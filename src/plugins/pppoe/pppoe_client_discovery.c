@@ -389,6 +389,7 @@ discovery_ncp_sync (discovery_client_t *c)
       if (c->lcp.local_mru < 1280 || c->lcp.peer_mru < 1280)
         c->ipv6cp.state = PPPOE_NCP_FAILED;
     }
+  c->ipcp.peer_mru = c->ipv6cp.peer_mru = c->lcp.peer_mru;
 }
 
 /* Synchronize negotiated families with the data plane. If an already
@@ -817,10 +818,10 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
           discovery_send (vm, c, c->state == DISC_WAIT_PADO ?
                                  DISC_PADI : DISC_PADR);
           /* RFC 2516 section 8: double the PADI/PADR wait on retries.
-            * attempts is bounded to four before restarting discovery. */
-           c->deadline = now + (3U << c->attempts);
-           c->attempts++;
-         }
+           * attempts is bounded to four before restarting discovery. */
+          c->deadline = now + (3U << c->attempts);
+          c->attempts++;
+        }
     }
   return 0;
 }
