@@ -13,7 +13,7 @@
  * limitations under the License.
  */
 
-option version = "2.1.0";
+option version = "2.2.0";
 import "vnet/interface_types.api";
 import "vnet/ethernet/ethernet_types.api";
 import "vnet/ip/ip_types.api";
@@ -236,6 +236,26 @@ define pppoe_client_details
   u64 padt_rx;
   u64 ppp_tx;
   u64 ppp_rx;
+};
+
+/** All distinct offers for a probe, in arrival order. The filter is the
+ * access interface or ~0. No opaque cookie or relay tags are exposed.
+ */
+define pppoe_client_offer_dump
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index [default=0xffffffff];
+};
+
+define pppoe_client_offer_details
+{
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  vl_api_mac_address_t ac_mac;
+  u16 ac_name_len;
+  u8 ac_name[1490];
+  bool expired;
 };
 
 /*

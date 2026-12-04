@@ -306,6 +306,38 @@ vl_api_pppoe_client_dump_t_handler (vl_api_pppoe_client_dump_t *mp)
                        client_api_details, &ctx);
 }
 
+static void
+client_api_offer_details (u32 sw_if_index, const u8 *mac, const u8 *name,
+                          u8 expired, void *arg)
+{
+  client_api_walk_ctx_t *ctx = arg;
+  vl_api_pppoe_client_offer_details_t *rmp = vl_msg_api_alloc (sizeof (*rmp));
+  if (!rmp)
+    return;
+  clib_memset (rmp, 0, sizeof (*rmp));
+  rmp->_vl_msg_id = VL_API_PPPOE_CLIENT_OFFER_DETAILS + pppoe_main.msg_id_base;
+  rmp->context = ctx->context;
+  rmp->sw_if_index = sw_if_index;
+  rmp->expired = expired;
+  clib_memcpy_fast (rmp->ac_mac, mac, 6);
+  rmp->ac_name_len = clib_min (vec_len (name), sizeof (rmp->ac_name));
+  if (rmp->ac_name_len)
+    clib_memcpy_fast (rmp->ac_name, name, rmp->ac_name_len);
+  vl_api_send_msg_end (ctx->reg, rmp);
+}
+
+static void
+vl_api_pppoe_client_offer_dump_t_handler (vl_api_pppoe_client_offer_dump_t *mp)
+{
+  client_api_walk_ctx_t ctx = {
+    .reg = vl_api_client_index_to_registration (mp->client_index),
+    .context = mp->context,
+  };
+  if (ctx.reg)
+    pppoe_client_offer_walk (vlib_get_main (), mp->sw_if_index,
+                             client_api_offer_details, &ctx);
+}
+
 #include <pppoe/pppoe.api.c>
 static clib_error_t *
 pppoe_api_hookup (vlib_main_t * vm)

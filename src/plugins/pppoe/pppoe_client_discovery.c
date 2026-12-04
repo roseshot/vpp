@@ -1260,3 +1260,24 @@ pppoe_client_walk (vlib_main_t *vm, u32 sw_if_index,
     if (!discovery_find (entry->sw_if_index))
       client_status_emit (vm, entry, 0, cb, ctx);
 }
+
+/* The cache is owned by the main thread. The callback borrows its values
+ * synchronously and may not mutate the probe or its offer vector.
+ */
+void
+pppoe_client_offer_walk (vlib_main_t *vm, u32 sw_if_index,
+                         pppoe_client_offer_cb_t cb, void *ctx)
+{
+  ASSERT (vlib_get_thread_index () == 0);
+  discovery_client_t *c;
+  f64 now = vlib_time_now (vm);
+  pool_foreach (c, clients)
+    {
+      if (c->dial || c->state != DISC_OFFER ||
+          !client_show_matches (sw_if_index, c->sw_if_index))
+        continue;
+      discovery_offer_t *o;
+      vec_foreach (o, c->offers)
+        cb (c->sw_if_index, o->mac, o->name, c->deadline <= now, ctx);
+    }
+}

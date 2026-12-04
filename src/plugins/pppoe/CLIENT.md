@@ -168,6 +168,6 @@ until the 15-second offer window expires. Duplicate offers do not extend
 the window. The CLI lists all offers; dial reuses the first matching
 cached offer, or starts a new PADI when none match. Automatic selection
 uses the first valid offer. The existing client dump continues to show
-the first probe offer; a dedicated offer dump can expose the complete
-cache without changing that message. Idle clients do not wake the process
+the first probe offer. Use `pppoe_client_offer_dump` for all cached offers,
+including their expiry status, filtered by access interface. Idle clients do not wake the process
 when no runtime exists; active runtimes still poll link state.

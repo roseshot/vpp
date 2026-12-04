@@ -237,6 +237,13 @@ class TestPPPoEClient(VppTestCase):
             state = self.vapi.cli("show pppoe client discovery")
             self.assertIn("ac-name 'first'", state)
             self.assertEqual(state.count("ac-name 'second'"), 1)
+            rows = self.vapi.pppoe_client_offer_dump(sw_if_index=index)
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(
+                [bytes(row.ac_name)[:row.ac_name_len] for row in rows],
+                [b"first", b"second"],
+            )
+            self.assertFalse(any(row.expired for row in rows))
             self.pg_enable_capture(self.pg_interfaces)
             self.vapi.pppoe_client_dial(sw_if_index=index,
                                        ac_name_len=6, ac_name=b"second")
@@ -245,6 +252,7 @@ class TestPPPoEClient(VppTestCase):
             self.assertEqual(padr[Ether].dst, mac2)
             self.assertEqual(self.find_tag(padr, 0x0103), token)
             self.assertEqual(self.find_tag(padr, 0x0104), b"second")
+            self.assertEqual(self.vapi.pppoe_client_offer_dump(sw_if_index=index), [])
         finally:
             rows = self.vapi.pppoe_client_dump(sw_if_index=index)
             if rows:

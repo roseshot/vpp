@@ -69,3 +69,9 @@ typedef void (*pppoe_client_status_cb_t) (const pppoe_client_status_t *status,
                                          void *ctx);
 void pppoe_client_walk (vlib_main_t *vm, u32 sw_if_index,
                         pppoe_client_status_cb_t cb, void *ctx);
+
+typedef void (*pppoe_client_offer_cb_t) (u32 sw_if_index,
+                                        const u8 *mac, const u8 *name,
+                                        u8 expired, void *ctx);
+void pppoe_client_offer_walk (vlib_main_t *vm, u32 sw_if_index,
+                              pppoe_client_offer_cb_t cb, void *ctx);
