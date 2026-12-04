@@ -23,26 +23,12 @@ enum
   LCP_OPT_AUTH = 3,
   LCP_OPT_MAGIC = 5,
   LCP_MIN_MRU = 128,
-  LCP_MAX_REQUESTS = 10,
 };
 
 static u16
 lcp_u16 (const u8 *p)
 {
   return ((u16) p[0] << 8) | p[1];
-}
-
-static void
-lcp_update_state (pppoe_lcp_t *lcp)
-{
-  if (lcp->local_acked && lcp->peer_acked)
-    lcp->state = PPPOE_LCP_OPENED;
-  else if (lcp->local_acked)
-    lcp->state = PPPOE_LCP_ACK_RCVD;
-  else if (lcp->peer_acked)
-    lcp->state = PPPOE_LCP_ACK_SENT;
-  else
-    lcp->state = PPPOE_LCP_REQ_SENT;
 }
 
 static void
@@ -121,22 +107,19 @@ pppoe_lcp_tick (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
   if (lcp->state == PPPOE_LCP_DOWN || lcp->state == PPPOE_LCP_FAILED ||
       lcp->deadline > now)
     return;
-  if (lcp->attempts >= LCP_MAX_REQUESTS)
+  if (lcp->attempts >= PPPOE_FSM_MAX_CONFIGURE)
     {
-      lcp->state = PPPOE_LCP_FAILED;
+      lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_TO_EXPIRED);
       return;
     }
-  if (lcp->local_acked)
-    {
-      lcp->local_acked = 0;
-      lcp->id++;
-    }
+  if (pppoe_fsm_local_acked (lcp->state))
+    lcp->id++;
+  lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_TO_MORE);
   lcp_request_options (lcp, options);
   lcp->request_sent = lcp_send_packet (send, ctx, LCP_CONF_REQ, lcp->id,
                                       options, sizeof (options));
   lcp->attempts++;
-  lcp->deadline = now + 3;
-  lcp_update_state (lcp);
+  lcp->deadline = now + PPPOE_FSM_RESTART_TIME;
 }
 
 /* Validate complete option TLVs before sending any response. Reject options
@@ -191,7 +174,8 @@ lcp_peer_request (pppoe_lcp_t *lcp, u8 id, const u8 *data, u16 len,
 
   if (lcp->state == PPPOE_LCP_OPENED)
     pppoe_lcp_start (lcp);
-  lcp->peer_acked = 0;
+  /* A successfully transmitted Ack is the RCR+ event. */
+  u8 acked = 0;
   if (vec_len (reject))
     lcp_send_packet (send, ctx, LCP_CONF_REJ, id, reject, vec_len (reject));
   else if (vec_len (nak))
@@ -201,11 +185,12 @@ lcp_peer_request (pppoe_lcp_t *lcp, u8 id, const u8 *data, u16 len,
       lcp->peer_mru = peer_mru;
       lcp->peer_magic = magic;
       lcp->peer_auth = auth;
-      lcp->peer_acked = 1;
+      acked = 1;
     }
-  if (!lcp->local_acked && !lcp->request_sent)
+  lcp->state = pppoe_fsm_event (lcp->state, acked ? PPPOE_FSM_RCR_GOOD :
+                                                  PPPOE_FSM_RCR_BAD);
+  if (!pppoe_fsm_local_acked (lcp->state) && !lcp->request_sent)
     lcp->deadline = now;
-  lcp_update_state (lcp);
 
 done:
   vec_free (reject);
@@ -234,14 +219,14 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
       lcp_peer_request (lcp, id, options, n, now, send, ctx);
       break;
     case LCP_CONF_ACK:
-      if (!lcp->request_sent || lcp->local_acked || id != lcp->id ||
+      if (!lcp->request_sent || pppoe_fsm_local_acked (lcp->state) || id != lcp->id ||
           n != sizeof (expected) || clib_memcmp (expected, options, n))
         return;
-      lcp->local_acked = 1;
-      lcp_update_state (lcp);
+      lcp->attempts = 0;
+      lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_RCA);
       break;
     case LCP_CONF_NAK:
-      if (!lcp->request_sent || lcp->local_acked || id != lcp->id ||
+      if (!lcp->request_sent || pppoe_fsm_local_acked (lcp->state) || id != lcp->id ||
           n != 4 || options[0] != LCP_OPT_MRU || options[1] != 4)
         return;
       {
@@ -250,12 +235,13 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
           return;
         lcp->local_mru = mru;
         lcp->request_sent = 0;
-        lcp->id++;
-        lcp->deadline = now;
+          lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_RCN);
+          lcp->id++;
+          lcp->deadline = now;
       }
       break;
     case LCP_CONF_REJ:
-      if (lcp->request_sent && !lcp->local_acked && id == lcp->id &&
+      if (lcp->request_sent && !pppoe_fsm_local_acked (lcp->state) && id == lcp->id &&
           n == sizeof (expected) && !clib_memcmp (expected, options, n))
         lcp->state = PPPOE_LCP_FAILED;
       break;
