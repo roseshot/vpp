@@ -413,10 +413,8 @@ discovery_ncp_sync (discovery_client_t *c)
   c->ipcp.peer_mru = c->ipv6cp.peer_mru = c->lcp.peer_mru;
 }
 
-/* Synchronize negotiated families with the data plane. If an already
- * published family closes, restart the link rather than leaving stale
- * routes or adjacencies. A second family may open later on the same link.
- */
+/* Synchronize each NCP independently, retaining the managed interface
+ * and any other opened family across network-layer renegotiation. */
 static int
 discovery_network_sync (discovery_client_t *c)
 {
@@ -429,12 +427,17 @@ discovery_network_sync (discovery_client_t *c)
       if (c->ipv6cp.state == PPPOE_NCP_OPENED)
         protocols |= PPPOE_CLIENT_IP6;
     }
-  if ((c->network.protocols & ~protocols) ||
-      (c->network.sw_if_index != ~0 &&
-       !vnet_sw_interface_is_admin_up (vnet_get_main (),
-                                       c->network.sw_if_index)))
+  if (c->network.sw_if_index != ~0 &&
+      !vnet_sw_interface_is_admin_up (vnet_get_main (),
+                                      c->network.sw_if_index))
     return -1;
-  if (!protocols || protocols == c->network.protocols)
+  if (c->lcp.state != PPPOE_LCP_OPENED ||
+      c->auth.state != PPPOE_AUTH_COMPLETE)
+    {
+      discovery_network_down (c);
+      return 0;
+    }
+  if (protocols == c->network.protocols)
     return 0;
 
   ip4_address_t local4, peer4;

@@ -26,6 +26,10 @@ typedef struct
   u8 code_reject_id;
   u8 attempts;
   u8 request_sent;
+  u8 dns_mask;
+  u8 dns[2][4];
+  u8 iid_missing_nak;
+  u8 last_iid_nak[8];
   /* IPv4 address (4 bytes) or IPv6 interface identifier (8 bytes). */
   u8 local[8];
   u8 peer[8];

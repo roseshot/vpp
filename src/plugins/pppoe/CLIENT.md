@@ -107,8 +107,7 @@ Operator disconnect disables redial; failure or peer termination redials.
 
 Remaining work: complete RFC 1661 administrative/lower-layer event
 coverage, configurable Restart/Max-Terminate/Max-Configure/Max-Failure,
-per-family NCP
-lifecycle, additional options, lifecycle failure testing and interoperability
+remaining NCP option coverage, lifecycle failure testing and interoperability
 tests. The shared FSM covers active negotiation and LCP termination;
 final session teardown remains owned by the discovery process. New protocol
 code should be written from RFCs using VPP pools, vectors and timers, without
@@ -137,8 +136,13 @@ or IP forwarding.
 IPCP requests an IPv4 address and accepts a nonzero unicast address from
 Configure-Nak; IPv6CP negotiates a local/peer 64-bit IID. The state and
 negotiated values are visible in show output. IPv6CP is not DHCPv6-PD and
-no global IPv6 prefix is assigned. Compression and DNS options are not yet
-negotiated. IPCP Opened installs a local /32 and a peer host route when the peer address
+no global IPv6 prefix is assigned. IPCP requests primary and secondary DNS
+(RFC 1877); either can be rejected independently. Negotiated DNS addresses
+are reported in CLI output; no global resolver settings are modified.
+Compression is not negotiated. A family leaving Opened withdraws its own addresses, routes and forwarding
+under the worker barrier, retaining the managed interface and the other
+family. Full LCP/session teardown still removes the interface. IPCP Opened
+installs a local /32 and a peer host route when the peer address
 is known. IPv6CP Opened enables the negotiated IPv6 link-local address.
 
 Managed interfaces use the existing PPPoE encapsulation/decapsulation and

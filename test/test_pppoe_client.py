@@ -24,6 +24,7 @@ class TestPPPoEClient(VppTestCase):
         for pg in self.pg_interfaces:
             pg.admin_up()
             pg.config_ip4()
+            self.addCleanup(pg.unconfig_ip4)
             pg.resolve_arp()
 
         wan, lan, other = self.pg_interfaces
@@ -350,13 +351,18 @@ class TestPPPoEClient(VppTestCase):
         """Negotiate replacement magic, reject invalid replies and bound Naks."""
         self.native_discovery(lcp_options="nak")
 
+    def test_ncp_family_lifecycle(self):
+        """IPCP renegotiation and IPv6CP termination preserve the PPP session."""
+        self.native_discovery(ncp_lifecycle=True)
+
     def native_discovery(self, auth=0, probe=False, termination="padt",
-                         lcp_options="default"):
+                         lcp_options="default", ncp_lifecycle=False):
         self.create_pg_interfaces(range(2))
         wan, lan = self.pg_interfaces
         wan.admin_up()
         lan.admin_up()
         lan.config_ip4()
+        self.addCleanup(lan.unconfig_ip4)
         lan.resolve_arp()
         self.pg_enable_capture(self.pg_interfaces)
         start = f"pppoe client dial interface {wan.name}"
@@ -585,9 +591,18 @@ class TestPPPoEClient(VppTestCase):
             ipcp = requests[0x8021]
             self.assertEqual(ipcp[2], 1)
             self.assertEqual(ipcp[6:12], b"\x03\x06\x00\x00\x00\x00")
+            self.assertEqual(ipcp[12:24],
+                             b"\x81\x06" + b"\0" * 4 + b"\x83\x06" + b"\0" * 4)
+            # An unsupported secondary DNS must not fail IPCP.
+            retry = self.send_and_expect(
+                wan, [ncp_packet(0x8021, 4, ipcp[3], ipcp[18:24])], wan
+            )[0]
+            ipcp = bytes(retry[PPPoE].payload)
+            self.assertEqual(ipcp[4:6], b"\x00\x10")
             ip4_option = b"\x03\x06\xc0\x00\x02\x02"
+            dns_option = b"\x81\x06\xc0\x00\x02\x35"
             new_req = self.send_and_expect(
-                wan, [ncp_packet(0x8021, 3, ipcp[3], ip4_option)], wan
+                wan, [ncp_packet(0x8021, 3, ipcp[3], ip4_option + dns_option)], wan
             )[0]
             new_ipcp = bytes(new_req[PPPoE].payload)
             self.assertEqual(new_ipcp[6:12], ip4_option)
@@ -598,7 +613,9 @@ class TestPPPoEClient(VppTestCase):
             )[0]
             self.assertEqual(bytes(ip4_ack[PPPoE].payload)[2:12],
                              b"\x02\x6f\x00\x0a" + peer4)
-            self.pg_send(wan, [ncp_packet(0x8021, 2, new_ipcp[3], ip4_option)])
+            self.assertEqual(new_ipcp[12:18], dns_option)
+            self.pg_send(wan, [ncp_packet(0x8021, 2, new_ipcp[3],
+                                          ip4_option + dns_option)])
 
             ipv6cp = requests[0x8057]
             self.assertEqual(ipv6cp[2], 1)
@@ -621,6 +638,8 @@ class TestPPPoEClient(VppTestCase):
             self.assertIn("lcp Opened", state)
             self.assertIn("auth Complete", state)
             self.assertIn("ipcp Opened local 192.0.2.2 peer 192.0.2.1", state)
+            self.assertIn("dns1 192.0.2.53", state)
+            self.assertNotIn("dns2 ", state)
             self.assertIn("ipv6cp Opened", state)
             self.assertIn("network-interface pppoe_client", state)
             self.assertIn("ip4 up ip6 up default-route no", state)
@@ -695,6 +714,43 @@ class TestPPPoEClient(VppTestCase):
             encap = self.send_and_expect(lan, [outbound], wan)[0]
             self.assertEqual(encap[PPPoE].sessionid, 77)
             self.assertEqual(encap[IP].dst, "192.0.2.1")
+            if ncp_lifecycle:
+                # Renegotiate IPv4 while IPv6 remains published.
+                replies = self.send_and_expect(
+                    wan, [ncp_packet(0x8021, 1, 121, peer4)], wan, n_rx=2
+                )
+                conf = {bytes(p[PPPoE].payload)[2]: bytes(p[PPPoE].payload)
+                        for p in replies}
+                self.assertEqual(set(conf), {1, 2})
+                down = self.vapi.pppoe_client_dump(sw_if_index=wan.sw_if_index)[0]
+                self.assertFalse(down.ip4_up)
+                self.assertTrue(down.ip6_up)
+                self.assertEqual(down.network_sw_if_index, row.network_sw_if_index)
+                self.assertEqual(down.session_id, 77)
+                self.pg_send(wan, [ncp_packet(0x8021, 2, conf[1][3], conf[1][6:])])
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    restored = self.vapi.pppoe_client_dump(
+                        sw_if_index=wan.sw_if_index)[0]
+                    if restored.ip4_up:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(restored.ip4_up and restored.ip6_up)
+                self.assertEqual(restored.network_sw_if_index, row.network_sw_if_index)
+                # IPv6CP failure must leave IPv4 forwarding intact.
+                ack = self.send_and_expect(
+                    wan, [ncp_packet(0x8057, 5, 122)], wan
+                )[0]
+                self.assertEqual(bytes(ack[PPPoE].payload)[:6],
+                                 struct.pack("!HBBH", 0x8057, 6, 122, 4))
+                remaining = self.vapi.pppoe_client_dump(
+                    sw_if_index=wan.sw_if_index)[0]
+                self.assertTrue(remaining.ip4_up)
+                self.assertFalse(remaining.ip6_up)
+                self.assertEqual(remaining.network_sw_if_index, row.network_sw_if_index)
+                self.send_and_expect(wan, [inbound] * 5, lan)
+                self.send_and_expect(lan, [outbound], wan)
+
             padt = (
                 Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8863)
                 / PPPoED(code=0xA7, sessionid=77)

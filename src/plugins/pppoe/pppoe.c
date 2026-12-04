@@ -619,16 +619,18 @@ pppoe_client_route (u32 fib_index, u32 sw_if_index, fib_protocol_t proto,
                                  ~0, 1, FIB_ROUTE_PATH_FLAG_NONE);
 }
 
-void
-pppoe_client_network_down (pppoe_client_network_t *net,
-                           vnet_pppoe_add_del_session_args_t *a)
+/* Caller holds the worker barrier. Gate forwarding before withdrawing
+ * each family's managed routes and addresses. */
+static void
+pppoe_client_network_withdraw_locked (pppoe_client_network_t *net, u8 removed)
 {
-  if (net->sw_if_index == ~0)
-    return;
   vlib_main_t *vm = vlib_get_main ();
   u32 sw = net->sw_if_index;
-  vlib_worker_thread_barrier_sync (vm);
-  if (net->protocols & PPPOE_CLIENT_IP4)
+  pppoe_session_t *t = pool_elt_at_index (
+    pppoe_main.sessions, pppoe_main.session_index_by_sw_if_index[sw]);
+  net->protocols &= ~removed;
+  t->client_protocols = net->protocols;
+  if (removed & PPPOE_CLIENT_IP4)
     {
       if (net->default_route)
         pppoe_client_route (net->fib4, sw, FIB_PROTOCOL_IP4, 0, 0);
@@ -636,15 +638,27 @@ pppoe_client_network_down (pppoe_client_network_t *net,
         pppoe_client_route (net->fib4, sw, FIB_PROTOCOL_IP4, &net->peer4, 0);
       vnet_error_report (ip4_add_del_interface_address (vm, sw, &net->local4, 32, 1));
       fib_table_unlock (net->fib4, FIB_PROTOCOL_IP4, pppoe_client_fib_src);
+      adj_nbr_walk (sw, FIB_PROTOCOL_IP4, pppoe_client_restack, t);
     }
-  if (net->protocols & PPPOE_CLIENT_IP6)
+  if (removed & PPPOE_CLIENT_IP6)
     {
       if (net->default_route)
         pppoe_client_route (net->fib6, sw, FIB_PROTOCOL_IP6, 0, 0);
       ip6_link_disable (sw);
       fib_table_unlock (net->fib6, FIB_PROTOCOL_IP6, pppoe_client_fib_src);
+      adj_nbr_walk (sw, FIB_PROTOCOL_IP6, pppoe_client_restack, t);
     }
+}
 
+void
+pppoe_client_network_down (pppoe_client_network_t *net,
+                           vnet_pppoe_add_del_session_args_t *a)
+{
+  if (net->sw_if_index == ~0)
+    return;
+  vlib_main_t *vm = vlib_get_main ();
+  vlib_worker_thread_barrier_sync (vm);
+  pppoe_client_network_withdraw_locked (net, net->protocols);
   a->is_add = 0;
   int rv = pppoe_add_del_session_locked (a, 0);
   if (rv)
@@ -665,7 +679,8 @@ pppoe_client_network_up (pppoe_client_network_t *net,
   vnet_main_t *vnm = vnet_get_main ();
   int rv = 0;
   u8 added = protocols & ~net->protocols;
-  if (!added)
+  u8 removed = net->protocols & ~protocols;
+  if (!added && !removed)
     return 0;
 
   vlib_worker_thread_barrier_sync (vm);
@@ -681,6 +696,9 @@ pppoe_client_network_up (pppoe_client_network_t *net,
   u32 sw = net->sw_if_index;
   pppoe_session_t *t = pool_elt_at_index (
     pppoe_main.sessions, pppoe_main.session_index_by_sw_if_index[sw]);
+
+  if (removed)
+    pppoe_client_network_withdraw_locked (net, removed);
 
   if (added & PPPOE_CLIENT_IP4)
     {

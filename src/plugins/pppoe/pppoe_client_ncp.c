@@ -15,6 +15,8 @@ enum
   NCP_TERM_REQ = 5,
   NCP_TERM_ACK = 6,
   NCP_CODE_REJ = 7,
+  IPCP_PRIMARY_DNS = 129,
+  IPCP_SECONDARY_DNS = 131,
 };
 
 static u8
@@ -44,13 +46,102 @@ ncp_value_valid (const pppoe_ncp_t *ncp, const u8 *value)
 }
 
 static u8
-ncp_option (pppoe_ncp_t *ncp, u8 out[10])
+ncp_option (const pppoe_ncp_t *ncp, u8 out[18])
 {
   u8 n = ncp_value_size (ncp);
   out[0] = ncp_option_type (ncp);
   out[1] = n + 2;
   clib_memcpy_fast (out + 2, ncp->local, n);
-  return n + 2;
+  u8 len = n + 2;
+  if (ncp->protocol == PPPOE_IPCP_PROTOCOL)
+    for (u8 i = 0; i < 2; i++)
+      if (ncp->dns_mask & (1 << i))
+        {
+          out[len++] = IPCP_PRIMARY_DNS + 2 * i;
+          out[len++] = 6;
+          clib_memcpy_fast (out + len, ncp->dns[i], 4);
+          len += 4;
+        }
+  return len;
+}
+
+/* A DNS Reject disables only that optional address. Validate the entire
+ * ordered option subset before applying any changes. */
+static int
+ncp_adjust_ipcp (pppoe_ncp_t *ncp, const u8 *opt, u16 len, int reject)
+{
+  u8 expected[18], local[4], dns[2][4], mask = ncp->dns_mask;
+  u8 total = ncp_option (ncp, expected), offset = 0;
+  u8 address_rejected = 0;
+  clib_memcpy_fast (local, ncp->local, 4);
+  clib_memcpy_fast (dns, ncp->dns, sizeof (dns));
+  if (!len)
+    return 0;
+  while (len)
+    {
+      if (len < 6 || opt[1] != 6)
+        return 0;
+      u8 i = offset;
+      while (i < total && expected[i] != opt[0])
+        i += 6;
+      if (i == total || (reject && clib_memcmp (opt, expected + i, 6)))
+        return 0;
+      offset = i + 6;
+      if (opt[0] == 3)
+        {
+          if (reject)
+            address_rejected = 1;
+          else
+            {
+              if (!ncp_value_valid (ncp, opt + 2) ||
+                  (pppoe_fsm_peer_acked (ncp->state) &&
+                   !clib_memcmp (opt + 2, ncp->peer, 4)))
+                return 0;
+              clib_memcpy_fast (local, opt + 2, 4);
+            }
+        }
+      else
+        {
+          u8 j = (opt[0] - IPCP_PRIMARY_DNS) / 2;
+          if (reject)
+            {
+              mask &= ~(1 << j);
+              clib_memset (dns[j], 0, 4);
+            }
+          else
+            {
+              if (!ncp_value_valid (ncp, opt + 2))
+                return 0;
+              clib_memcpy_fast (dns[j], opt + 2, 4);
+            }
+        }
+      opt += 6;
+      len -= 6;
+    }
+  if (address_rejected)
+    ncp->state = PPPOE_NCP_FAILED;
+  clib_memcpy_fast (ncp->local, local, 4);
+  clib_memcpy_fast (ncp->dns, dns, sizeof (dns));
+  ncp->dns_mask = mask;
+  return 1;
+}
+
+/* Generate a link-local IID suggestion, clearing the universal bit.
+ * Avoid zero and both current identifiers; no global address is assigned. */
+static void
+ncp_suggest_iid (const pppoe_ncp_t *ncp, u8 out[8], const u8 avoid[8])
+{
+  clib_memcpy_fast (out, ncp->local, 8);
+  out[0] &= ~2;
+  do
+    {
+      out[7]++;
+      if (!out[7])
+        out[6]++;
+    }
+  while (!ncp_value_valid (ncp, out) ||
+         !clib_memcmp (out, ncp->local, 8) ||
+         !clib_memcmp (out, avoid, 8));
 }
 
 static int
@@ -83,6 +174,8 @@ pppoe_ncp_start (pppoe_ncp_t *ncp, u16 protocol, const u8 mac[6])
   ncp->protocol = protocol;
   ncp->state = PPPOE_NCP_REQ_SENT;
   ncp->id++;
+  if (protocol == PPPOE_IPCP_PROTOCOL)
+    ncp->dns_mask = 3;
   if (protocol == PPPOE_IPV6CP_PROTOCOL)
     {
       /* Modified EUI-64 starting proposal. A peer Nak may replace it. */
@@ -111,7 +204,7 @@ pppoe_ncp_tick (pppoe_ncp_t *ncp, f64 now, pppoe_auth_send_fn send,
   if (pppoe_fsm_local_acked (ncp->state))
     ncp->id++;
   ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_TO_MORE);
-  u8 option[10];
+  u8 option[18];
   u8 len = ncp_option (ncp, option);
   ncp->request_sent = ncp_send (ncp, send, ctx, NCP_CONF_REQ, ncp->id,
                                option, len);
@@ -155,6 +248,7 @@ ncp_peer_request (pppoe_ncp_t *ncp, u8 id, const u8 *data, u16 len,
       ncp->attempts = 0;
       ncp->id++;
       ncp->deadline = now;
+      ncp->iid_missing_nak = 0;
     }
   /* A successfully transmitted Ack is the RCR+ event. */
   u8 acked = 0;
@@ -162,12 +256,24 @@ ncp_peer_request (pppoe_ncp_t *ncp, u8 id, const u8 *data, u16 len,
     ncp_send (ncp, send, ctx, NCP_CONF_REJ, id, reject, vec_len (reject));
   else if (ncp->protocol == PPPOE_IPV6CP_PROTOCOL && (!seen || bad_value))
     {
-      u8 suggested[10];
-      ncp_option (ncp, suggested);
-      /* Suggest a different non-zero IID; no global IPv6 address is assigned. */
-      suggested[2] ^= 2;
-      suggested[9] ^= 1;
-      ncp_send (ncp, send, ctx, NCP_CONF_NAK, id, suggested, 10);
+      if ((!seen && ncp->iid_missing_nak) ||
+          (seen && !ncp_value_valid (ncp, peer) &&
+           !ncp_value_valid (ncp, ncp->local)))
+        {
+          if (seen)
+            ncp_send (ncp, send, ctx, NCP_CONF_REJ, id, data, len);
+          /* No valid IID: do not enable IPv6 without a recovery policy. */
+          ncp->state = PPPOE_NCP_FAILED;
+          goto done;
+        }
+      u8 suggested[10] = { 1, 10 };
+      ncp_suggest_iid (ncp, suggested + 2, peer);
+      if (ncp_send (ncp, send, ctx, NCP_CONF_NAK, id, suggested, 10))
+        {
+          clib_memcpy_fast (ncp->last_iid_nak, suggested + 2, 8);
+          if (!seen)
+            ncp->iid_missing_nak = 1;
+        }
     }
   else if (bad_value)
     {
@@ -200,7 +306,7 @@ pppoe_ncp_input (pppoe_ncp_t *ncp, const u8 *data, u16 len,
   u8 code = data[0], id = data[1];
   const u8 *opt = data + 4;
   u16 n = plen - 4;
-  u8 expected[10];
+  u8 expected[18];
   u8 expected_len = ncp_option (ncp, expected);
   u8 matching = ncp->request_sent && !pppoe_fsm_local_acked (ncp->state) &&
                 id == ncp->id;
@@ -221,21 +327,46 @@ pppoe_ncp_input (pppoe_ncp_t *ncp, const u8 *data, u16 len,
       ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_RCA);
       break;
     case NCP_CONF_NAK:
-      if (!matching || n != expected_len ||
-          opt[0] != ncp_option_type (ncp) || opt[1] != expected_len ||
-          !ncp_value_valid (ncp, opt + 2) ||
-          (pppoe_fsm_peer_acked (ncp->state) &&
-           !clib_memcmp (opt + 2, ncp->peer, ncp_value_size (ncp))))
+    case NCP_CONF_REJ:
+      if (!matching)
         return;
-      clib_memcpy_fast (ncp->local, opt + 2, ncp_value_size (ncp));
+      if (ncp->protocol == PPPOE_IPCP_PROTOCOL)
+        {
+          if (!ncp_adjust_ipcp (ncp, opt, n, code == NCP_CONF_REJ))
+            return;
+        }
+      else
+        {
+          if (n != expected_len || opt[0] != ncp_option_type (ncp) ||
+              opt[1] != expected_len)
+            return;
+          if (code == NCP_CONF_REJ)
+            {
+              if (!clib_memcmp (opt, expected, n))
+                ncp->state = PPPOE_NCP_FAILED;
+              return;
+            }
+          if (!ncp_value_valid (ncp, opt + 2))
+            return;
+          if (!clib_memcmp (opt + 2, ncp->last_iid_nak, 8) ||
+              (pppoe_fsm_peer_acked (ncp->state) &&
+               !clib_memcmp (opt + 2, ncp->peer, 8)))
+            {
+              u8 next[8];
+              ncp_suggest_iid (ncp, next, opt + 2);
+              if (!clib_memcmp (next, ncp->peer, 8))
+                next[5] ^= 1;
+              clib_memcpy_fast (ncp->local, next, 8);
+            }
+          else
+            clib_memcpy_fast (ncp->local, opt + 2, 8);
+        }
+      if (ncp->state == PPPOE_NCP_FAILED)
+        break;
       ncp->request_sent = 0;
       ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_RCN);
       ncp->id++;
       ncp->deadline = now;
-      break;
-    case NCP_CONF_REJ:
-      if (matching && n == expected_len && !clib_memcmp (opt, expected, n))
-        ncp->state = PPPOE_NCP_FAILED;
       break;
     case NCP_TERM_REQ:
       ncp_send (ncp, send, ctx, NCP_TERM_ACK, id, 0, 0);
@@ -266,9 +397,16 @@ format_pppoe_ncp_state (u8 *s, va_list *args)
     return s;
 
   if (ncp->protocol == PPPOE_IPCP_PROTOCOL)
-    return format (s, " local %u.%u.%u.%u peer %u.%u.%u.%u",
-                   ncp->local[0], ncp->local[1], ncp->local[2], ncp->local[3],
-                   ncp->peer[0], ncp->peer[1], ncp->peer[2], ncp->peer[3]);
+    {
+      s = format (s, " local %u.%u.%u.%u peer %u.%u.%u.%u",
+                  ncp->local[0], ncp->local[1], ncp->local[2], ncp->local[3],
+                  ncp->peer[0], ncp->peer[1], ncp->peer[2], ncp->peer[3]);
+      for (u8 i = 0; i < 2; i++)
+        if ((ncp->dns_mask & (1 << i)) && ncp_value_valid (ncp, ncp->dns[i]))
+          s = format (s, " dns%u %u.%u.%u.%u", i + 1, ncp->dns[i][0],
+                      ncp->dns[i][1], ncp->dns[i][2], ncp->dns[i][3]);
+      return s;
+    }
   s = format (s, " local-iid ");
   for (u8 i = 0; i < 8; i++)
     s = format (s, "%02x", ncp->local[i]);
