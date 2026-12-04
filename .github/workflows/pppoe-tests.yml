@@ -31,17 +31,31 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
       - name: Verify change scope
         shell: bash
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth=1 origin e5be95828309405621593977835d55fe3ad0130d
+          git cat-file -e e5be95828309405621593977835d55fe3ad0130d^{commit}
           git diff --name-only e5be95828309405621593977835d55fe3ad0130d HEAD > "$RUNNER_TEMP/pppoe-changes.txt"
           cat "$RUNNER_TEMP/pppoe-changes.txt"
           if grep -Ev '^(src/plugins/pppoe/.*|test/test_pppoe(_client)?\.py|\.github/workflows/pppoe-tests\.yml)$' "$RUNNER_TEMP/pppoe-changes.txt"; then
             echo 'Unexpected changes outside PPPoE scope'
             exit 1
           fi
+      - name: Verify VPP version metadata
+        run: |
+          set -euo pipefail
+          if ! git describe --long --match 'v*'; then
+            # Forks may not retain upstream release tags. Fetch official tags
+            # without changing the checked-out commit or pushing any refs.
+            git fetch --tags --no-recurse-submodules https://github.com/FDio/vpp.git
+          fi
+          git describe --long --match 'v*'
+          version="$(bash src/scripts/version)"
+          echo "VPP version: $version"
+          [[ "$version" =~ ^[0-9] ]]
       - name: Install VPP build dependencies
         run: |
           set -euo pipefail
