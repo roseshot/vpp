@@ -281,10 +281,12 @@ typedef struct
   ip6_address_t local6;
   u32 fib4;
   u32 fib6;
+  adj_index_t mcast4;
+  adj_index_t mcast6;
 } pppoe_client_network_t;
 
-void pppoe_client_network_down (pppoe_client_network_t *net,
-                                vnet_pppoe_add_del_session_args_t *a);
+void pppoe_client_network_down (pppoe_client_network_t *net);
+void pppoe_client_network_destroy (pppoe_client_network_t *net);
 int pppoe_client_network_up (pppoe_client_network_t *net,
                              vnet_pppoe_add_del_session_args_t *a,
                              u8 protocols, const ip4_address_t *local4,

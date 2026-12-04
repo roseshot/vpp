@@ -157,18 +157,28 @@ no global IPv6 prefix is assigned. IPCP requests primary and secondary DNS
 are reported in CLI output; no global resolver settings are modified.
 Compression is not negotiated. A family leaving Opened withdraws its own addresses, routes and forwarding
 under the worker barrier, retaining the managed interface and the other
-family. Full LCP/session teardown still removes the interface. IPCP Opened
+family. Automatic LCP/session teardown retains the interface. IPCP Opened
 installs a local /32 and a peer host route when the peer address
 is known. IPv6CP Opened enables the negotiated IPv6 link-local address.
 
 Managed interfaces use the existing PPPoE encapsulation/decapsulation and
 are named pppoe_client<N>. The MTU is the smaller of the negotiated MRUs.
 IPv4 and IPv6 ingress are enabled independently. Optional `default-route`
-installs a low-priority interface route for each opened family. Stop,
-PADT, access-link loss or LCP/auth failure
-removes the owned routes and addresses and deletes the managed interface.
-A single NCP loss withdraws only that family. Do not change a managed
-interface's VRF or manually provision its negotiated addresses. Global IPv6
+installs a low-priority interface route for each opened family. PADT,
+access-link loss or LCP/auth failure withdraws managed L3 state, unpublishes
+the old session key and sets link-down, but retains the interface and its
+sw_if_index for the duration of the dial. A replacement session updates
+the receive key, MRU, MTU and existing unicast/multicast adjacency rewrites
+before forwarding resumes. Admin-down on the managed interface pauses
+automatic discovery; admin-up permits redial. Explicit disconnect or
+access-interface deletion destroys the managed interface. A single NCP
+loss withdraws only that family.
+
+Set VRF bindings while the retained interface is detached; live VRF changes
+during negotiated forwarding and manual changes to negotiated addresses
+are unsupported. Interface-scoped user features are not deliberately
+removed during redial; NAT/ACL behavior and dynamic address changes need
+integration testing. Global IPv6
 address/prefix provisioning is outside IPv6CP. No default route is added
 unless explicitly requested.
 
@@ -183,6 +193,7 @@ Configuration is independent of the runtime PPP session. `set pppoe client`
 replaces the complete configuration for that access interface; omitted
 options return to defaults. It does not transmit packets. Disconnect stops
 redial and immediately withdraws forwarding, while retaining configuration.
+The retained interface is destroyed on completion of explicit disconnect.
 An established session closes asynchronously (normally on Terminate-Ack,
 otherwise after the bounded retry interval). Poll the client dump until
 runtime is false, or CLI shows Configured, before deleting configuration
@@ -194,7 +205,7 @@ discovery packets and submitted control packets for the current runtime,
 including automatic retries; disconnect releases these counters. Use
 standard VPP interface counters for data traffic. CLI uses declarative
 argument types and calls the main-thread control interface declared in
-pppoe_client_control.h; binary API messages are not added yet.
+pppoe_client_control.h.
 
 ## Binary API
 

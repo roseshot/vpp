@@ -87,10 +87,29 @@ VNET_DEVICE_CLASS (pppoe_device_class,static) = {
 /* A separate naming class avoids inspecting recycled legacy session slots.
  * Both device classes use the same hardware class and adjacency callbacks.
  */
+/* Keep administrative state independent of the negotiated link. The
+ * session slot and its interface mapping survive automatic redial. */
+static clib_error_t *
+pppoe_client_admin_up_down (vnet_main_t *vnm, u32 hw_if_index, u32 flags)
+{
+  vnet_hw_interface_t *hw = vnet_get_hw_interface (vnm, hw_if_index);
+  u32 sw = hw->sw_if_index;
+  u32 *map = pppoe_main.session_index_by_sw_if_index;
+  u32 hw_flags = 0;
+  if ((flags & VNET_SW_INTERFACE_FLAG_ADMIN_UP) &&
+      sw < vec_len (map) && map[sw] != ~0)
+    {
+      pppoe_session_t *t = pool_elt_at_index (pppoe_main.sessions, map[sw]);
+      if (t->session_id && t->client_protocols)
+        hw_flags = VNET_HW_INTERFACE_FLAG_LINK_UP;
+    }
+  return vnet_hw_interface_set_flags (vnm, hw_if_index, hw_flags);
+}
+
 VNET_DEVICE_CLASS (pppoe_client_device_class, static) = {
   .name = "PPPoE client",
   .format_device_name = format_pppoe_client_name,
-  .admin_up_down_function = pppoe_interface_admin_up_down,
+  .admin_up_down_function = pppoe_client_admin_up_down,
 };
 
 static u8 *
@@ -571,13 +590,14 @@ vnet_pppoe_add_del_session (vnet_pppoe_add_del_session_args_t *a,
   return rv;
 }
 
-/* Restack existing neighbour adjacencies when another NCP opens. */
+/* Refresh retained adjacencies before restacking on a negotiated link. */
 static adj_walk_rc_t
 pppoe_client_restack (adj_index_t ai, void *ctx)
 {
   pppoe_session_t *t = ctx;
   ip_adjacency_t *adj = adj_get (ai);
-  if (adj->lookup_next_index == IP_LOOKUP_NEXT_MIDCHAIN)
+  if (adj->lookup_next_index == IP_LOOKUP_NEXT_MIDCHAIN ||
+      adj->lookup_next_index == IP_LOOKUP_NEXT_MCAST_MIDCHAIN)
     {
       dpo_id_t dpo = DPO_INVALID;
       if ((adj->ia_link == VNET_LINK_IP4 &&
@@ -585,6 +605,17 @@ pppoe_client_restack (adj_index_t ai, void *ctx)
           (adj->ia_link == VNET_LINK_IP6 &&
            (t->client_protocols & PPPOE_CLIENT_IP6)))
         {
+          vnet_main_t *vnm = vnet_get_main ();
+          uword len = pppoe_client_l2_len (
+            vnet_get_sw_interface (vnm, t->encap_if_index));
+          u8 *rewrite = pppoe_build_rewrite (vnm, t->sw_if_index,
+                                             adj->ia_link, 0);
+          if (adj->lookup_next_index == IP_LOOKUP_NEXT_MCAST_MIDCHAIN)
+            adj_mcast_midchain_update_rewrite (ai, pppoe_fixup, (void *) len,
+                                               ADJ_FLAG_NONE, rewrite, 0, 0);
+          else
+            adj_nbr_midchain_update_rewrite (ai, pppoe_fixup, (void *) len,
+                                             ADJ_FLAG_NONE, rewrite);
           interface_tx_dpo_add_or_lock (
             vnet_link_to_dpo_proto (adj->ia_link), t->encap_if_index, &dpo);
           adj_nbr_midchain_stack (ai, &dpo);
@@ -594,6 +625,28 @@ pppoe_client_restack (adj_index_t ai, void *ctx)
         adj_nbr_midchain_unstack (ai);
     }
   return ADJ_WALK_RC_CONTINUE;
+}
+
+/* Hold one reference to each multicast adjacency for the interface
+ * lifetime so it can be safely refreshed without a non-exported walk API. */
+static void
+pppoe_client_refresh_family (pppoe_client_network_t *net,
+                             pppoe_session_t *t, fib_protocol_t proto)
+{
+  adj_nbr_walk (net->sw_if_index, proto, pppoe_client_restack, t);
+  adj_index_t ai = proto == FIB_PROTOCOL_IP4 ? net->mcast4 : net->mcast6;
+  if (ai != ADJ_INDEX_INVALID)
+    pppoe_client_restack (ai, t);
+}
+
+static void
+pppoe_client_link_state (pppoe_session_t *t)
+{
+  vnet_main_t *vnm = vnet_get_main ();
+  u32 flags = t->session_id && t->client_protocols &&
+                vnet_sw_interface_is_admin_up (vnm, t->sw_if_index) ?
+                VNET_HW_INTERFACE_FLAG_LINK_UP : 0;
+  vnet_error_report (vnet_hw_interface_set_flags (vnm, t->hw_if_index, flags));
 }
 
 /* A distinct, low-priority source owns only routes created by this client. */
@@ -638,7 +691,7 @@ pppoe_client_network_withdraw_locked (pppoe_client_network_t *net, u8 removed)
         pppoe_client_route (net->fib4, sw, FIB_PROTOCOL_IP4, &net->peer4, 0);
       vnet_error_report (ip4_add_del_interface_address (vm, sw, &net->local4, 32, 1));
       fib_table_unlock (net->fib4, FIB_PROTOCOL_IP4, pppoe_client_fib_src);
-      adj_nbr_walk (sw, FIB_PROTOCOL_IP4, pppoe_client_restack, t);
+      pppoe_client_refresh_family (net, t, FIB_PROTOCOL_IP4);
     }
   if (removed & PPPOE_CLIENT_IP6)
     {
@@ -646,25 +699,67 @@ pppoe_client_network_withdraw_locked (pppoe_client_network_t *net, u8 removed)
         pppoe_client_route (net->fib6, sw, FIB_PROTOCOL_IP6, 0, 0);
       ip6_link_disable (sw);
       fib_table_unlock (net->fib6, FIB_PROTOCOL_IP6, pppoe_client_fib_src);
-      adj_nbr_walk (sw, FIB_PROTOCOL_IP6, pppoe_client_restack, t);
+      pppoe_client_refresh_family (net, t, FIB_PROTOCOL_IP6);
     }
 }
 
+/* Detach the session key and managed L3 state, but retain the interface,
+ * counters, user features, FIB bindings and device instance. */
+static void
+pppoe_client_network_down_locked (pppoe_client_network_t *net)
+{
+  if (net->sw_if_index == ~0)
+    return;
+  pppoe_main_t *pem = &pppoe_main;
+  pppoe_session_t *t = pool_elt_at_index (
+    pem->sessions, pem->session_index_by_sw_if_index[net->sw_if_index]);
+  if (t->session_id)
+    {
+      pppoe_client_key_t key = pppoe_client_key (
+        t->encap_if_index, t->client_mac, clib_host_to_net_u16 (t->session_id));
+      hash_unset_mem_free (&pem->client_session_by_key, &key);
+    }
+  t->session_id = 0;
+  pppoe_client_network_withdraw_locked (net, net->protocols);
+  pppoe_client_link_state (t);
+}
+
 void
-pppoe_client_network_down (pppoe_client_network_t *net,
-                           vnet_pppoe_add_del_session_args_t *a)
+pppoe_client_network_down (pppoe_client_network_t *net)
 {
   if (net->sw_if_index == ~0)
     return;
   vlib_main_t *vm = vlib_get_main ();
   vlib_worker_thread_barrier_sync (vm);
-  pppoe_client_network_withdraw_locked (net, net->protocols);
-  a->is_add = 0;
-  int rv = pppoe_add_del_session_locked (a, 0);
-  if (rv)
-    clib_warning ("PPPoE managed session deletion failed: %d", rv);
+  pppoe_client_network_down_locked (net);
+  vlib_worker_thread_barrier_release (vm);
+}
+
+void
+pppoe_client_network_destroy (pppoe_client_network_t *net)
+{
+  if (net->sw_if_index == ~0)
+    return;
+  vlib_main_t *vm = vlib_get_main ();
+  vnet_main_t *vnm = vnet_get_main ();
+  pppoe_main_t *pem = &pppoe_main;
+  u32 sw = net->sw_if_index;
+  vlib_worker_thread_barrier_sync (vm);
+  pppoe_client_network_down_locked (net);
+  pppoe_session_t *t = pool_elt_at_index (
+    pem->sessions, pem->session_index_by_sw_if_index[sw]);
+  if (net->mcast4 != ADJ_INDEX_INVALID)
+    adj_unlock (net->mcast4);
+  if (net->mcast6 != ADJ_INDEX_INVALID)
+    adj_unlock (net->mcast6);
+  vnet_reset_interface_l3_output_node (vm, sw);
+  vnet_error_report (vnet_sw_interface_set_flags (vnm, sw, 0));
+  /* Keep the mapping and pool element valid through interface callbacks. */
+  vnet_delete_hw_interface (vnm, t->hw_if_index);
+  pem->session_index_by_sw_if_index[sw] = ~0;
+  pool_put (pem->sessions, t);
   net->sw_if_index = ~0;
-  net->protocols = 0;
+  net->mcast4 = net->mcast6 = ADJ_INDEX_INVALID;
   vlib_worker_thread_barrier_release (vm);
 }
 
@@ -690,12 +785,38 @@ pppoe_client_network_up (pppoe_client_network_t *net,
       rv = pppoe_add_del_session_locked (a, &net->sw_if_index);
       if (rv)
         goto done;
-      vnet_sw_interface_set_mtu (vnm, net->sw_if_index, mtu);
+      net->mcast4 = adj_mcast_add_or_lock (FIB_PROTOCOL_IP4, VNET_LINK_IP4,
+                                           net->sw_if_index);
+      net->mcast6 = adj_mcast_add_or_lock (FIB_PROTOCOL_IP6, VNET_LINK_IP6,
+                                           net->sw_if_index);
     }
 
   u32 sw = net->sw_if_index;
   pppoe_session_t *t = pool_elt_at_index (
     pppoe_main.sessions, pppoe_main.session_index_by_sw_if_index[sw]);
+
+  if (!t->session_id)
+    {
+      /* A new AC/SID must never reuse the previous receive key or rewrite. */
+      pppoe_client_key_t key = pppoe_client_key (
+        a->encap_if_index, a->client_mac, clib_host_to_net_u16 (a->session_id));
+      if (!a->session_id || a->session_id == 0xffff ||
+          t->encap_if_index != a->encap_if_index ||
+          pppoe_client_session_lookup (a->encap_if_index, a->client_mac,
+                                        clib_host_to_net_u16 (a->session_id)) != ~0)
+        {
+          rv = VNET_API_ERROR_INVALID_VALUE;
+          goto done;
+        }
+      vnet_hw_interface_t *hw = vnet_get_sup_hw_interface (vnm, a->encap_if_index);
+      t->session_id = a->session_id;
+      clib_memcpy_fast (t->local_mac, hw->hw_address, 6);
+      clib_memcpy_fast (t->client_mac, a->client_mac, 6);
+      hash_set_mem_alloc (&pppoe_main.client_session_by_key, &key,
+                          t - pppoe_main.sessions);
+    }
+  t->client_mru = a->client_mru;
+  vnet_sw_interface_set_mtu (vnm, sw, mtu);
 
   if (removed)
     pppoe_client_network_withdraw_locked (net, removed);
@@ -719,7 +840,7 @@ pppoe_client_network_up (pppoe_client_network_t *net,
         pppoe_client_route (net->fib4, sw, FIB_PROTOCOL_IP4, &net->peer4, 1);
       if (net->default_route)
         pppoe_client_route (net->fib4, sw, FIB_PROTOCOL_IP4, 0, 1);
-      adj_nbr_walk (sw, FIB_PROTOCOL_IP4, pppoe_client_restack, t);
+      pppoe_client_refresh_family (net, t, FIB_PROTOCOL_IP4);
     }
 
   if (added & PPPOE_CLIENT_IP6)
@@ -739,12 +860,14 @@ pppoe_client_network_up (pppoe_client_network_t *net,
       t->client_protocols = net->protocols;
       if (net->default_route)
         pppoe_client_route (net->fib6, sw, FIB_PROTOCOL_IP6, 0, 1);
-      adj_nbr_walk (sw, FIB_PROTOCOL_IP6, pppoe_client_restack, t);
+      pppoe_client_refresh_family (net, t, FIB_PROTOCOL_IP6);
     }
 
 done:
   if (rv)
-    pppoe_client_network_down (net, a);
+    pppoe_client_network_down_locked (net);
+  else
+    pppoe_client_link_state (t);
   vlib_worker_thread_barrier_release (vm);
   return rv;
 }
@@ -980,7 +1103,8 @@ show_pppoe_session_command_fn (vlib_main_t * vm,
 
   pool_foreach (t, pem->sessions)
 		 {
-		    vlib_cli_output (vm, "%U",format_pppoe_session, t);
+		    if (!t->is_managed || t->session_id)
+                      vlib_cli_output (vm, "%U",format_pppoe_session, t);
 		}
 
   return 0;

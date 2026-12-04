@@ -173,9 +173,7 @@ discovery_session_args (discovery_client_t *c,
 static void
 discovery_network_down (discovery_client_t *c)
 {
-  vnet_pppoe_add_del_session_args_t a;
-  discovery_session_args (c, &a);
-  pppoe_client_network_down (&c->network, &a);
+  pppoe_client_network_down (&c->network);
 }
 
 static void
@@ -954,6 +952,12 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
                 }
               continue;
             }
+          /* An operator can hold the retained interface down while
+           * preserving its configuration; resume discovery on admin-up. */
+          if (c->network.sw_if_index != ~0 &&
+              !vnet_sw_interface_is_admin_up (vnet_get_main (),
+                                              c->network.sw_if_index))
+            continue;
           if (c->state == DISC_OFFER || c->state == DISC_NO_OFFER)
             continue;
           if (c->deadline > now)
@@ -993,7 +997,7 @@ static void
 discovery_remove (discovery_client_t *c)
 {
   vlib_main_t *vm = vlib_get_main ();
-  discovery_network_down (c);
+  pppoe_client_network_destroy (&c->network);
   vlib_worker_thread_barrier_sync (vm);
   pppoe_main.discovery_by_sw_if_index[c->sw_if_index] = ~0;
   vlib_worker_thread_barrier_release (vm);
@@ -1164,6 +1168,7 @@ client_start (vlib_main_t *vm, u32 sw_if_index, u8 dial,
     {
       pool_get_zero (clients, c);
       c->network.sw_if_index = ~0;
+      c->network.mcast4 = c->network.mcast6 = ADJ_INDEX_INVALID;
     }
   c->dial = dial;
   vec_free (c->wanted_ac_name);

@@ -192,7 +192,9 @@ define pppoe_client_dump
 /** One row per configured or active access interface. A configured-only
  * row has runtime=false. SESSION means PADS received, not IP forwarding.
  * ip4_up/ip6_up identify enabled forwarding. network_sw_if_index is ~0
- * until an interface is published. Selected/requested/configured AC names
+ * until the first NCP opens. The interface index persists across automatic
+ * redial until explicit disconnect; ip4_up/ip6_up remain false while detached.
+ * Selected/requested/configured AC names
  * are byte arrays with explicit lengths. No credentials are returned.
  * Counters count accepted discovery or submitted/received control
  * packets in the current runtime and are cleared on disconnect.

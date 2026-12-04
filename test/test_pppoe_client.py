@@ -359,9 +359,13 @@ class TestPPPoEClient(VppTestCase):
         """Accept only the requested Service-Name through PADO and PADS."""
         self.native_discovery(service_name=b"test-service")
 
+    def test_persistent_redial(self):
+        """Retain interface and static route across replacement session ID."""
+        self.native_discovery(redial=True)
+
     def native_discovery(self, auth=0, probe=False, termination="padt",
                          lcp_options="default", ncp_lifecycle=False,
-                         service_name=b""):
+                         service_name=b"", redial=False):
         self.create_pg_interfaces(range(2))
         wan, lan = self.pg_interfaces
         wan.admin_up()
@@ -450,10 +454,12 @@ class TestPPPoEClient(VppTestCase):
             length = struct.unpack("!H", lcp[4:6])[0]
             options = lcp[6:2 + length]
 
+            session_id = 77
+
             def control(code, ident, payload=b""):
                 return (
                     Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8864)
-                    / PPPoE(sessionid=77)
+                    / PPPoE(sessionid=session_id)
                     / PPP(proto=0xC021)
                     / Raw(struct.pack("!BBH", code, ident, 4 + len(payload)) + payload)
                 )
@@ -592,7 +598,7 @@ class TestPPPoEClient(VppTestCase):
             def ncp_packet(protocol, code, ident, body=b""):
                 return (
                     Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8864)
-                    / PPPoE(sessionid=77)
+                    / PPPoE(sessionid=session_id)
                     / PPP(proto=protocol)
                     / Raw(struct.pack("!BBH", code, ident, 4 + len(body)) + body)
                 )
@@ -776,6 +782,82 @@ class TestPPPoEClient(VppTestCase):
                 Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8863)
                 / PPPoED(code=0xA7, sessionid=77)
             )
+            if redial:
+                original_sw = row.network_sw_if_index
+                static_dest = "198.51.100.7"
+                self.vapi.cli(f"ip route add {static_dest}/32 via {name}")
+                persistent = outbound.copy()
+                persistent[IP].dst = static_dest
+                first = self.send_and_expect(lan, [persistent], wan)[0]
+                self.assertEqual(first[PPPoE].sessionid, 77)
+                padi2 = self.send_and_expect(wan, [padt], wan)[0]
+                self.assertEqual(padi2[PPPoED].code, 0x09)
+                detached = self.vapi.pppoe_client_dump(
+                    sw_if_index=wan.sw_if_index)[0]
+                self.assertEqual(detached.network_sw_if_index, original_sw)
+                self.assertEqual(detached.session_id, 0)
+                self.assertFalse(detached.ip4_up or detached.ip6_up)
+                self.assertNotIn("192.0.2.2",
+                                 self.vapi.cli("show interface address"))
+                self.send_and_assert_no_replies(wan, [inbound], timeout=0.2)
+                self.send_and_assert_no_replies(lan, [persistent], timeout=0.2)
+                token2 = self.find_tag(padi2, 0x0103)
+                self.assertNotEqual(token2, token)
+                host2 = self.tag(0x0103, token2)
+                pado2 = (Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8863)
+                         / PPPoED(code=0x07, sessionid=0)
+                         / Raw(service + host2 + self.tag(0x0102, b"test-ac")))
+                padr2 = self.send_and_expect(wan, [pado2], wan)[0]
+                self.assertEqual(padr2[PPPoED].code, 0x19)
+                session_id = 88
+                pads2 = (Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8863)
+                         / PPPoED(code=0x65, sessionid=session_id)
+                         / Raw(service + host2))
+                req2 = self.send_and_expect(wan, [pads2], wan)[0]
+                lc = bytes(req2[PPPoE].payload)
+                self.assertEqual(lc[:3], b"\xc0\x21\x01")
+                new_magic = struct.pack("!I",
+                    (struct.unpack("!I", lc[12:16])[0] % 0xffffffff) + 1)
+                peer_opt = b"\x01\x04\x05\xd4\x05\x06" + new_magic
+                self.send_and_expect(wan, [control(1, 123, peer_opt)], wan)
+                ncps = self.send_and_expect(
+                    wan, [control(2, lc[3], lc[6:2 + struct.unpack("!H", lc[4:6])[0]])],
+                    wan, n_rx=2
+                )
+                ncps = {struct.unpack("!H", bytes(p[PPPoE].payload)[:2])[0]:
+                        bytes(p[PPPoE].payload) for p in ncps}
+                ip4_new = b"\x03\x06\xc0\x00\x02\x03"
+                dns_new = b"\x81\x06\xc0\x00\x02\x35\x83\x06\xc0\x00\x02\x36"
+                rq = self.send_and_expect(
+                    wan, [ncp_packet(0x8021, 3, ncps[0x8021][3],
+                                     ip4_new + dns_new)], wan
+                )[0]
+                rq = bytes(rq[PPPoE].payload)
+                self.send_and_expect(wan, [ncp_packet(0x8021, 1, 124, peer4)], wan)
+                self.pg_send(wan, [ncp_packet(0x8021, 2, rq[3], ip4_new + dns_new)])
+                self.send_and_expect(wan, [ncp_packet(0x8057, 1, 125, peer6)], wan)
+                self.pg_send(wan, [ncp_packet(0x8057, 2, ncps[0x8057][3],
+                                               ncps[0x8057][6:16])])
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    restored = self.vapi.pppoe_client_dump(
+                        sw_if_index=wan.sw_if_index)[0]
+                    if restored.ip4_up and restored.ip6_up:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(restored.ip4_up and restored.ip6_up)
+                self.assertEqual(restored.network_sw_if_index, original_sw)
+                self.assertEqual(restored.session_id, 88)
+                self.assertEqual(str(restored.local_ip4), "192.0.2.3")
+                after = self.send_and_expect(lan, [persistent], wan)[0]
+                self.assertEqual(after[PPPoE].sessionid, 88)
+                self.send_and_assert_no_replies(wan, [inbound], timeout=0.2)
+                current = inbound.copy()
+                current[PPPoE].sessionid = 88
+                self.send_and_expect(wan, [current], lan)
+                self.vapi.cli(f"ip route del {static_dest}/32 via {name}")
+                padt[PPPoED].sessionid = 88
+
             if termination in ("local", "timeout"):
                 self.pg_enable_capture(self.pg_interfaces)
                 self.vapi.pppoe_client_disconnect(sw_if_index=wan.sw_if_index)
@@ -823,13 +905,25 @@ class TestPPPoEClient(VppTestCase):
                 self.pg_send(wan, [padt])
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
-                state = self.vapi.cli("show pppoe client")
-                if "network-interface" not in state:
+                closed = self.vapi.pppoe_client_dump(
+                    sw_if_index=wan.sw_if_index)[0]
+                if not closed.runtime or (not closed.session_id and
+                        not closed.ip4_up and not closed.ip6_up):
                     break
                 time.sleep(0.05)
-            self.assertNotIn("network-interface", state)
+            self.assertFalse(closed.ip4_up or closed.ip6_up)
+            if termination in ("local", "timeout"):
+                self.assertFalse(closed.runtime)
+                self.assertNotIn(name, self.vapi.cli("show interface address"))
+            else:
+                self.assertTrue(closed.runtime)
+                self.assertEqual(closed.network_sw_if_index,
+                                 row.network_sw_if_index)
+                self.assertEqual(closed.session_id, 0)
             self.assertNotIn("client-mode", self.vapi.cli("show pppoe session"))
-            self.assertNotIn(name, self.vapi.cli("show interface address"))
+            self.assertNotIn("192.0.2.2", self.vapi.cli("show interface address"))
+            if redial:
+                self.assertNotIn("192.0.2.3", self.vapi.cli("show interface address"))
         finally:
             state = self.vapi.cli("show pppoe client")
             if wan.name in state and "state Configured" not in state:
