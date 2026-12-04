@@ -26,6 +26,7 @@ typedef struct
   u8 id;
   u8 attempts;
   u8 sent;
+  u8 rechallenge_pending;
   f64 deadline;
 } pppoe_auth_t;
 
