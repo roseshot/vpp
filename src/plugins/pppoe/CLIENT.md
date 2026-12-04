@@ -15,8 +15,8 @@ FIB commands. Remove addresses and routes before deleting the session. Do not
 use this CLI until an external controller has completed discovery and PPP
 negotiation. No default route or BNG reverse host route is installed by this CLI.
 
-This increment supports untagged Ethernet only. The existing shared MAC/session
-ID lookup prohibits duplicates even on different access interfaces. Client
+This increment supports untagged Ethernet only. Client lookup is keyed by access interface, peer MAC and session ID;
+legacy BNG lookup is unchanged. Client
 ingress verifies the access interface and destination MAC. Legacy server
 session dumps deliberately exclude client sessions; use the CLI for now.
 Existing BNG control-plane dispatch remains unchanged.
@@ -37,7 +37,12 @@ count. PADS alone does not authorize IP forwarding; the native PPP state
 machine is not yet implemented. Do not combine the discovery command with a
 manually provisioned session on the same access interface.
 
-Next increments: interface-scoped lookup; PPP FSM/LCP and PAP/CHAP; IPCP/IPv6CP, address/route lifecycle and
+Next increments: PPP FSM/LCP and PAP/CHAP; IPCP/IPv6CP, address/route lifecycle and
 negotiated MRU; reconnect, keepalive, API and integration tests. New protocol
 code should be written from RFCs using VPP pools, vectors and timers, without
 vendoring pppd or adding a new OpenSSL dependency.
+
+Session publication/removal uses a worker barrier. Discovery handoff carries
+an interface generation so queued events cannot target a replacement client.
+The receive parser validates contiguous headers and advertised payload lengths.
+Chained-buffer padding handling and performance still require testing.

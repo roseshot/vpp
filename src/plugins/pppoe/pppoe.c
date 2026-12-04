@@ -272,8 +272,9 @@ pppoe_decap_next_is_valid (pppoe_main_t * pem, u32 is_ip6,
   return decap_fib_index < r->n_next_nodes;
 }
 
-int vnet_pppoe_add_del_session
-  (vnet_pppoe_add_del_session_args_t * a, u32 * sw_if_indexp)
+static int
+pppoe_add_del_session_locked (vnet_pppoe_add_del_session_args_t *a,
+                              u32 *sw_if_indexp)
 {
   pppoe_main_t *pem = &pppoe_main;
   pppoe_session_t *t = 0;
@@ -336,28 +337,24 @@ int vnet_pppoe_add_del_session
   /* The one-entry cache belongs to a single table. */
   cached_key.raw = cached_result.raw = ~0;
 
-  /* lookup session_table */
-  pppoe_lookup_1 (&pem->session_table, &cached_key, &cached_result,
-		  a->client_mac, clib_host_to_net_u16 (a->session_id),
-		  &key, &bucket, &result);
-
-  /* Do not let a legacy server operation mutate a client session.
-   * The shared table still requires unique peer MAC/session ID pairs.
-   */
-  if (result.fields.session_index != ~0)
-    {
-      t = pool_elt_at_index (pem->sessions, result.fields.session_index);
-      if (t->is_client != a->is_client ||
-          (a->is_client && t->encap_if_index != a->encap_if_index))
-        return a->is_add ? VNET_API_ERROR_TUNNEL_EXIST :
-                          VNET_API_ERROR_NO_SUCH_ENTRY;
-    }
-
+  pppoe_client_key_t client_key =
+    pppoe_client_key (a->encap_if_index, a->client_mac,
+                      clib_host_to_net_u16 (a->session_id));
   if (a->is_client)
-    result.fields.sw_if_index = a->encap_if_index;
+    {
+      result.fields.sw_if_index = a->encap_if_index;
+      result.fields.session_index = pppoe_client_session_lookup (
+        a->encap_if_index, a->client_mac,
+        clib_host_to_net_u16 (a->session_id));
+    }
   else
-    pppoe_learn_process (&pem->session_table, a->encap_if_index,
-                         &key, &cached_key, &bucket, &result);
+    {
+      pppoe_lookup_1 (&pem->session_table, &cached_key, &cached_result,
+                      a->client_mac, clib_host_to_net_u16 (a->session_id),
+                      &key, &bucket, &result);
+      pppoe_learn_process (&pem->session_table, a->encap_if_index,
+                           &key, &cached_key, &bucket, &result);
+    }
 
   if (a->is_add)
     {
@@ -382,12 +379,6 @@ int vnet_pppoe_add_del_session
 #undef _
 
       clib_memcpy (t->client_mac, a->client_mac, 6);
-
-      /* update pppoe fib with session_index */
-      result.fields.session_index = t - pem->sessions;
-      pppoe_update_1 (&pem->session_table,
-		      a->client_mac, clib_host_to_net_u16 (a->session_id),
-		      &key, &bucket, &result);
 
       vnet_hw_interface_t *hi;
       if (vec_len (pem->free_pppoe_session_hw_if_indices) > 0)
@@ -437,6 +428,16 @@ int vnet_pppoe_add_del_session
       vnet_set_interface_l3_output_node (vnm->vlib_main, sw_if_index,
 					 (u8 *) "tunnel-output");
 
+      /* Publish only after interface initialization. */
+      result.fields.session_index = t - pem->sessions;
+      if (a->is_client)
+        hash_set_mem_alloc (&pem->client_session_by_key, &client_key,
+                            result.fields.session_index);
+      else
+        pppoe_update_1 (&pem->session_table, a->client_mac,
+                        clib_host_to_net_u16 (a->session_id), &key,
+                        &bucket, &result);
+
       /* A client owns its local address and routes; no BNG host route. */
       if (!a->is_client)
         fib_table_entry_path_add (a->decap_fib_index, &pfx,
@@ -466,8 +467,7 @@ int vnet_pppoe_add_del_session
 
       if (a->is_client)
         {
-          BVT (clib_bihash_kv) kv = { .key = key.raw };
-          BV (clib_bihash_add_del) (&pem->session_table, &kv, 0);
+          hash_unset_mem_free (&pem->client_session_by_key, &client_key);
         }
       else
         {
@@ -494,6 +494,20 @@ int vnet_pppoe_add_del_session
     *sw_if_indexp = sw_if_index;
 
   return 0;
+}
+
+int
+vnet_pppoe_add_del_session (vnet_pppoe_add_del_session_args_t *a,
+                           u32 *sw_if_indexp)
+{
+  vlib_main_t *vm = vlib_get_main ();
+  int rv;
+
+  ASSERT (vlib_get_thread_index () == 0);
+  vlib_worker_thread_barrier_sync (vm);
+  rv = pppoe_add_del_session_locked (a, sw_if_indexp);
+  vlib_worker_thread_barrier_release (vm);
+  return rv;
 }
 
 static clib_error_t *
@@ -837,6 +851,9 @@ pppoe_init (vlib_main_t * vm)
 
   pem->vnet_main = vnet_get_main ();
   pem->vlib_main = vm;
+  pem->cp_if_index = ~0;
+  pem->client_session_by_key = hash_create_mem (0, sizeof (pppoe_client_key_t),
+                                                sizeof (uword));
 
   /* Create the hash table  */
   BV (clib_bihash_init) (&pem->link_table, "pppoe link table",

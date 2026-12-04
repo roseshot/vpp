@@ -34,6 +34,45 @@ static u8 * format_pppoe_rx_trace (u8 * s, va_list * args)
   return s;
 }
 
+static_always_inline int
+pppoe_parse_input (vlib_main_t *vm, vlib_buffer_t *b,
+                   ethernet_header_t **eth, pppoe_header_t **ph,
+                   u16 *type, u16 *sid, u16 *proto, u32 *l2_len)
+{
+  vlib_buffer_reset (b);
+  *l2_len = sizeof (ethernet_header_t);
+  if (b->current_length < *l2_len)
+    return 0;
+  *eth = vlib_buffer_get_current (b);
+  *type = clib_net_to_host_u16 ((*eth)->type);
+  if (*type == ETHERNET_TYPE_VLAN)
+    {
+      ethernet_vlan_header_t *vlan = (void *) (*eth + 1);
+      *l2_len += sizeof (*vlan);
+      if (b->current_length < *l2_len)
+        return 0;
+      *type = clib_net_to_host_u16 (vlan->type);
+    }
+  if (*type != ETHERNET_TYPE_PPPOE_SESSION &&
+      *type != ETHERNET_TYPE_PPPOE_DISCOVERY)
+    return 0;
+  if (b->current_length < *l2_len + 6)
+    return 0;
+  *ph = (void *) ((u8 *) *eth + *l2_len);
+  u16 payload = clib_net_to_host_u16 ((*ph)->length);
+  *sid = clib_net_to_host_u16 ((*ph)->session_id);
+  if ((*ph)->ver_type != PPPOE_VER_TYPE ||
+      payload > vlib_buffer_length_in_chain (vm, b) - *l2_len - 6)
+    return 0;
+  if (*type == ETHERNET_TYPE_PPPOE_DISCOVERY)
+    return 1;
+  if ((*ph)->code || !*sid || *sid == 0xffff || payload < 2 ||
+      b->current_length < *l2_len + sizeof (**ph))
+    return 0;
+  *proto = clib_net_to_host_u16 ((*ph)->ppp_proto);
+  return 1;
+}
+
 VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
              vlib_node_runtime_t * node,
              vlib_frame_t * from_frame)
@@ -71,9 +110,10 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
 	  vlib_buffer_t * b0, * b1;
 	  u32 next0, next1;
 	  ethernet_header_t *h0, *h1;
-	  ethernet_vlan_header_t *vlan0 = 0, *vlan1 = 0;
           pppoe_header_t * pppoe0, * pppoe1;
           u16 ppp_proto0 = 0, ppp_proto1 = 0;
+          u16 sid0 = 0, sid1 = 0;
+          u32 l2_len0, l2_len1;
           pppoe_session_t * t0, * t1;
           u32 error0 = 0, error1 = 0;
 	  u32 sw_if_index0, sw_if_index1, len0, len1;
@@ -110,83 +150,59 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
           error0 = 0;
           error1 = 0;
 
-		  /* get client mac */
-          vlib_buffer_reset(b0);
-          h0 = vlib_buffer_get_current (b0);
-
-		  /* get pppoe header */
-		  type0 = clib_net_to_host_u16(h0->type);
-		  if(type0 == ETHERNET_TYPE_VLAN){
-			  vlan0 = (ethernet_vlan_header_t *)(h0+1);
-			  type0 = clib_net_to_host_u16(vlan0->type);
-			  pppoe0 = (pppoe_header_t*)(vlan0+1);
-			  if( type0 != ETHERNET_TYPE_PPPOE_DISCOVERY && type0 != ETHERNET_TYPE_PPPOE_SESSION ) {
-				error0 = PPPOE_ERROR_BAD_VER_TYPE;
-				result0.fields.session_index =
-				  ~0; // avoid tracing random data
-				next0 = PPPOE_INPUT_NEXT_DROP;
-				goto trace0;
-			  }
-		  } else {
-			  pppoe0 = (pppoe_header_t*)(h0+1);
-		  }
-
-          ppp_proto0 = clib_net_to_host_u16(pppoe0->ppp_proto);          
-
-          /* Manipulate packet 0 */
-          if ((ppp_proto0 != PPP_PROTOCOL_ip4)
-             && (ppp_proto0 != PPP_PROTOCOL_ip6))
+		  result0.raw = ~0;
+          if (!pppoe_parse_input (vm, b0, &h0, &pppoe0, &type0,
+                                  &sid0, &ppp_proto0, &l2_len0))
             {
-		  vlan0 == 0 ?
-	  	    vlib_buffer_advance(b0, sizeof(*h0))
-	      :
-	  	    vlib_buffer_advance(b0, sizeof(*h0)+sizeof(*vlan0));
-	      error0 = PPPOE_ERROR_CONTROL_PLANE;
-	      next0 = PPPOE_INPUT_NEXT_CP_INPUT;
-	      result0.fields.session_index = ~0;
-	      goto trace0;
+              error0 = PPPOE_ERROR_BAD_VER_TYPE;
+              next0 = PPPOE_INPUT_NEXT_DROP;
+              goto trace0;
+            }
+          if (type0 == ETHERNET_TYPE_PPPOE_DISCOVERY ||
+              (ppp_proto0 != PPP_PROTOCOL_ip4 &&
+               ppp_proto0 != PPP_PROTOCOL_ip6))
+            {
+              vlib_buffer_advance (b0, l2_len0);
+              error0 = PPPOE_ERROR_CONTROL_PLANE;
+              next0 = PPPOE_INPUT_NEXT_CP_INPUT;
+              goto trace0;
             }
 
-
-	  if (pppoe_client_discovery_enabled (
+          if (pppoe_client_discovery_enabled (
                 vnet_buffer (b0)->sw_if_index[VLIB_RX]))
             {
-              result0.fields.session_index = ~0;
               error0 = PPPOE_ERROR_NO_SUCH_SESSION;
               next0 = PPPOE_INPUT_NEXT_DROP;
               goto trace0;
             }
-
-          pppoe_lookup_1 (&pem->session_table, &cached_key, &cached_result,
-			  h0->src_address, pppoe0->session_id,
-			  &key0, &bucket0, &result0);
+          result0.fields.session_index = pppoe_client_session_lookup (
+            vnet_buffer (b0)->sw_if_index[VLIB_RX], h0->src_address,
+            pppoe0->session_id);
+          if (result0.fields.session_index == ~0)
+            pppoe_lookup_1 (&pem->session_table, &cached_key, &cached_result,
+                            h0->src_address, pppoe0->session_id,
+                            &key0, &bucket0, &result0);
           if (PREDICT_FALSE (result0.fields.session_index == ~0))
-	    {
-	      error0 = PPPOE_ERROR_NO_SUCH_SESSION;
-	      next0 = PPPOE_INPUT_NEXT_DROP;
-	      goto trace0;
-	    }
-
-	  t0 = pool_elt_at_index (pem->sessions,
-				  result0.fields.session_index);
-
-          if (PREDICT_FALSE (t0->is_client &&
-              (vnet_buffer (b0)->sw_if_index[VLIB_RX] != t0->encap_if_index ||
-               clib_memcmp (h0->dst_address, t0->local_mac, 6))))
             {
               error0 = PPPOE_ERROR_NO_SUCH_SESSION;
               next0 = PPPOE_INPUT_NEXT_DROP;
               goto trace0;
             }
+          t0 = pool_elt_at_index (pem->sessions,
+                                    result0.fields.session_index);
+          if (PREDICT_FALSE (t0->is_client &&
+              clib_memcmp (h0->dst_address, t0->local_mac, 6)))
+            {
+              error0 = PPPOE_ERROR_NO_SUCH_SESSION;
+              next0 = PPPOE_INPUT_NEXT_DROP;
+              goto trace0;
+            }
+          if (!(b0->flags & VLIB_BUFFER_NEXT_PRESENT))
+            b0->current_length =
+              l2_len0 + 6 + clib_net_to_host_u16 (pppoe0->length);
+          vlib_buffer_advance (b0, l2_len0 + sizeof (*pppoe0));
 
-
-	  /* Pop Eth and PPPoE header */
-	  vlan0 == 0 ?
-	  	vlib_buffer_advance(b0, sizeof(*h0)+sizeof(*pppoe0))
-	  :
-	  	vlib_buffer_advance(b0, sizeof(*h0)+sizeof(*vlan0)+sizeof(*pppoe0));
-
-	  next0 = (ppp_proto0==PPP_PROTOCOL_ip4)?
+          next0 = (ppp_proto0==PPP_PROTOCOL_ip4)?
 		  PPPOE_INPUT_NEXT_IP4_INPUT
 		  : PPPOE_INPUT_NEXT_IP6_INPUT;
 
@@ -224,85 +240,62 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
               tr->next_index = next0;
               tr->error = error0;
               tr->session_index = result0.fields.session_index;
-              tr->session_id = clib_net_to_host_u32(pppoe0->session_id);
+              tr->session_id = sid0;
             }
 
-          /* get client mac */
-          vlib_buffer_reset(b1);
-          h1 = vlib_buffer_get_current (b1);
-
-		  /* get pppoe header */
-		  type1 = clib_net_to_host_u16(h1->type);
-		  if(type1 == ETHERNET_TYPE_VLAN){
-			  vlan1 = (ethernet_vlan_header_t *)(h1+1);
-			  type1 = clib_net_to_host_u16(vlan1->type);
-			  pppoe1 = (pppoe_header_t*)(vlan1+1);
-			  if( type1 != ETHERNET_TYPE_PPPOE_DISCOVERY && type1 != ETHERNET_TYPE_PPPOE_SESSION ) {
-				error1 = PPPOE_ERROR_BAD_VER_TYPE;
-				result1.fields.session_index =
-				  ~0; // avoid tracing random data
-				next1 = PPPOE_INPUT_NEXT_DROP;
-				goto trace1;
-			  }
-		  } else {
-			  pppoe1 = (pppoe_header_t*)(h1+1);
-		  }
-
-		  ppp_proto1 = clib_net_to_host_u16(pppoe1->ppp_proto);
-
-          /* Manipulate packet 1 */
-          if ((ppp_proto1 != PPP_PROTOCOL_ip4)
-             && (ppp_proto1 != PPP_PROTOCOL_ip6))
+          result1.raw = ~0;
+          if (!pppoe_parse_input (vm, b1, &h1, &pppoe1, &type1,
+                                  &sid1, &ppp_proto1, &l2_len1))
             {
-		  vlan1 == 0 ?
-	  	    vlib_buffer_advance(b1, sizeof(*h1))
-	      :
-	  	    vlib_buffer_advance(b1, sizeof(*h1)+sizeof(*vlan1));
-	      error1 = PPPOE_ERROR_CONTROL_PLANE;
-	      next1 = PPPOE_INPUT_NEXT_CP_INPUT;
-	      result1.fields.session_index = ~0;
-	      goto trace1;
+              error1 = PPPOE_ERROR_BAD_VER_TYPE;
+              next1 = PPPOE_INPUT_NEXT_DROP;
+              goto trace1;
+            }
+          if (type1 == ETHERNET_TYPE_PPPOE_DISCOVERY ||
+              (ppp_proto1 != PPP_PROTOCOL_ip4 &&
+               ppp_proto1 != PPP_PROTOCOL_ip6))
+            {
+              vlib_buffer_advance (b1, l2_len1);
+              error1 = PPPOE_ERROR_CONTROL_PLANE;
+              next1 = PPPOE_INPUT_NEXT_CP_INPUT;
+              goto trace1;
             }
 
-	  if (pppoe_client_discovery_enabled (
+          if (pppoe_client_discovery_enabled (
                 vnet_buffer (b1)->sw_if_index[VLIB_RX]))
             {
-              result1.fields.session_index = ~0;
               error1 = PPPOE_ERROR_NO_SUCH_SESSION;
               next1 = PPPOE_INPUT_NEXT_DROP;
               goto trace1;
             }
-
-          pppoe_lookup_1 (&pem->session_table, &cached_key, &cached_result,
-			  h1->src_address, pppoe1->session_id,
-			  &key1, &bucket1, &result1);
+          result1.fields.session_index = pppoe_client_session_lookup (
+            vnet_buffer (b1)->sw_if_index[VLIB_RX], h1->src_address,
+            pppoe1->session_id);
+          if (result1.fields.session_index == ~0)
+            pppoe_lookup_1 (&pem->session_table, &cached_key, &cached_result,
+                            h1->src_address, pppoe1->session_id,
+                            &key1, &bucket1, &result1);
           if (PREDICT_FALSE (result1.fields.session_index == ~0))
-	    {
-	      error1 = PPPOE_ERROR_NO_SUCH_SESSION;
-	      next1 = PPPOE_INPUT_NEXT_DROP;
-	      goto trace1;
-	    }
-
-	  t1 = pool_elt_at_index (pem->sessions,
-				  result1.fields.session_index);
-
-          if (PREDICT_FALSE (t1->is_client &&
-              (vnet_buffer (b1)->sw_if_index[VLIB_RX] != t1->encap_if_index ||
-               clib_memcmp (h1->dst_address, t1->local_mac, 6))))
             {
               error1 = PPPOE_ERROR_NO_SUCH_SESSION;
               next1 = PPPOE_INPUT_NEXT_DROP;
               goto trace1;
             }
+          t1 = pool_elt_at_index (pem->sessions,
+                                    result1.fields.session_index);
+          if (PREDICT_FALSE (t1->is_client &&
+              clib_memcmp (h1->dst_address, t1->local_mac, 6)))
+            {
+              error1 = PPPOE_ERROR_NO_SUCH_SESSION;
+              next1 = PPPOE_INPUT_NEXT_DROP;
+              goto trace1;
+            }
+          if (!(b1->flags & VLIB_BUFFER_NEXT_PRESENT))
+            b1->current_length =
+              l2_len1 + 6 + clib_net_to_host_u16 (pppoe1->length);
+          vlib_buffer_advance (b1, l2_len1 + sizeof (*pppoe1));
 
-
-	  /* Pop Eth and PPPoE header */
-	  vlan1 == 0 ?
-	  	vlib_buffer_advance(b1, sizeof(*h1)+sizeof(*pppoe1))
-	  :
-	  	vlib_buffer_advance(b1, sizeof(*h1)+sizeof(*vlan1)+sizeof(*pppoe1));
-
-	  next1 = (ppp_proto1==PPP_PROTOCOL_ip4)?
+          next1 = (ppp_proto1==PPP_PROTOCOL_ip4)?
 		  PPPOE_INPUT_NEXT_IP4_INPUT
 		  : PPPOE_INPUT_NEXT_IP6_INPUT;
 
@@ -340,7 +333,7 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
               tr->next_index = next1;
               tr->error = error1;
               tr->session_index = result1.fields.session_index;
-              tr->session_id = clib_net_to_host_u32(pppoe1->session_id);
+              tr->session_id = sid1;
             }
 
 	  vlib_validate_buffer_enqueue_x2 (vm, node, next_index,
@@ -354,16 +347,16 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
 	  vlib_buffer_t * b0;
 	  u32 next0;
 	  ethernet_header_t *h0;
-	  ethernet_vlan_header_t *vlan0 = 0;
           pppoe_header_t * pppoe0;
-          u16 ppp_proto0 = 0;
+          u16 ppp_proto0 = 0, sid0 = 0;
+          u32 l2_len0;
           pppoe_session_t * t0;
           u32 error0;
 	  u32 sw_if_index0, len0;
 	  pppoe_entry_key_t key0;
 	  pppoe_entry_result_t result0;
 	  u32 bucket0;
-	  u32 type0;
+	  u16 type0;
 
 	  bi0 = from[0];
 	  to_next[0] = bi0;
@@ -375,81 +368,59 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
 	  b0 = vlib_get_buffer (vm, bi0);
 	  error0 = 0;
 
-          /* get client mac */
-          vlib_buffer_reset(b0);
-          h0 = vlib_buffer_get_current (b0);
-
-		  /* get pppoe header */
-		  type0 = clib_net_to_host_u16(h0->type);
-		  if(type0 == ETHERNET_TYPE_VLAN){
-			  vlan0 = (ethernet_vlan_header_t *)(h0+1);
-			  type0 = clib_net_to_host_u16(vlan0->type);
-			  pppoe0 = (pppoe_header_t*)(vlan0+1);
-			  if( type0 != ETHERNET_TYPE_PPPOE_DISCOVERY && type0 != ETHERNET_TYPE_PPPOE_SESSION ) {
-				error0 = PPPOE_ERROR_BAD_VER_TYPE;
-				result0.fields.session_index =
-				  ~0; // avoid tracing random data
-				next0 = PPPOE_INPUT_NEXT_DROP;
-				goto trace00;
-			  }
-		  } else {
-			  pppoe0 = (pppoe_header_t*)(h0+1);
-		  }
-
-          ppp_proto0 = clib_net_to_host_u16(pppoe0->ppp_proto);   
-
-          if ((ppp_proto0 != PPP_PROTOCOL_ip4)
-             && (ppp_proto0 != PPP_PROTOCOL_ip6))
+          result0.raw = ~0;
+          if (!pppoe_parse_input (vm, b0, &h0, &pppoe0, &type0,
+                                  &sid0, &ppp_proto0, &l2_len0))
             {
-		  vlan0 == 0 ?
-	  	    vlib_buffer_advance(b0, sizeof(*h0))
-	      :
-	  	    vlib_buffer_advance(b0, sizeof(*h0)+sizeof(*vlan0));
-	      error0 = PPPOE_ERROR_CONTROL_PLANE;
-	      next0 = PPPOE_INPUT_NEXT_CP_INPUT;
-	      result0.fields.session_index = ~0;
-	      goto trace00;
+              error0 = PPPOE_ERROR_BAD_VER_TYPE;
+              next0 = PPPOE_INPUT_NEXT_DROP;
+              goto trace00;
+            }
+          if (type0 == ETHERNET_TYPE_PPPOE_DISCOVERY ||
+              (ppp_proto0 != PPP_PROTOCOL_ip4 &&
+               ppp_proto0 != PPP_PROTOCOL_ip6))
+            {
+              vlib_buffer_advance (b0, l2_len0);
+              error0 = PPPOE_ERROR_CONTROL_PLANE;
+              next0 = PPPOE_INPUT_NEXT_CP_INPUT;
+              goto trace00;
             }
 
-	  if (pppoe_client_discovery_enabled (
+          if (pppoe_client_discovery_enabled (
                 vnet_buffer (b0)->sw_if_index[VLIB_RX]))
             {
-              result0.fields.session_index = ~0;
               error0 = PPPOE_ERROR_NO_SUCH_SESSION;
               next0 = PPPOE_INPUT_NEXT_DROP;
               goto trace00;
             }
-
-          pppoe_lookup_1 (&pem->session_table, &cached_key, &cached_result,
-			  h0->src_address, pppoe0->session_id,
-			  &key0, &bucket0, &result0);
+          result0.fields.session_index = pppoe_client_session_lookup (
+            vnet_buffer (b0)->sw_if_index[VLIB_RX], h0->src_address,
+            pppoe0->session_id);
+          if (result0.fields.session_index == ~0)
+            pppoe_lookup_1 (&pem->session_table, &cached_key, &cached_result,
+                            h0->src_address, pppoe0->session_id,
+                            &key0, &bucket0, &result0);
           if (PREDICT_FALSE (result0.fields.session_index == ~0))
-	    {
-	      error0 = PPPOE_ERROR_NO_SUCH_SESSION;
-	      next0 = PPPOE_INPUT_NEXT_DROP;
-	      goto trace00;
-	    }
-
-	  t0 = pool_elt_at_index (pem->sessions,
-				  result0.fields.session_index);
-
-          if (PREDICT_FALSE (t0->is_client &&
-              (vnet_buffer (b0)->sw_if_index[VLIB_RX] != t0->encap_if_index ||
-               clib_memcmp (h0->dst_address, t0->local_mac, 6))))
             {
               error0 = PPPOE_ERROR_NO_SUCH_SESSION;
               next0 = PPPOE_INPUT_NEXT_DROP;
               goto trace00;
             }
+          t0 = pool_elt_at_index (pem->sessions,
+                                    result0.fields.session_index);
+          if (PREDICT_FALSE (t0->is_client &&
+              clib_memcmp (h0->dst_address, t0->local_mac, 6)))
+            {
+              error0 = PPPOE_ERROR_NO_SUCH_SESSION;
+              next0 = PPPOE_INPUT_NEXT_DROP;
+              goto trace00;
+            }
+          if (!(b0->flags & VLIB_BUFFER_NEXT_PRESENT))
+            b0->current_length =
+              l2_len0 + 6 + clib_net_to_host_u16 (pppoe0->length);
+          vlib_buffer_advance (b0, l2_len0 + sizeof (*pppoe0));
 
-
-	  /* Pop Eth and PPPoE header */
-	  vlan0 == 0 ?
-	  	vlib_buffer_advance(b0, sizeof(*h0)+sizeof(*pppoe0))
-	  :
-	  	vlib_buffer_advance(b0, sizeof(*h0)+sizeof(*vlan0)+sizeof(*pppoe0));
-
-	  next0 = (ppp_proto0==PPP_PROTOCOL_ip4)?
+          next0 = (ppp_proto0==PPP_PROTOCOL_ip4)?
 		  PPPOE_INPUT_NEXT_IP4_INPUT
 		  : PPPOE_INPUT_NEXT_IP6_INPUT;
 
@@ -487,7 +458,7 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
               tr->next_index = next0;
               tr->error = error0;
               tr->session_index = result0.fields.session_index;
-              tr->session_id = clib_net_to_host_u16(pppoe0->session_id);
+              tr->session_id = sid0;
             }
 	  vlib_validate_buffer_enqueue_x1 (vm, node, next_index,
 					   to_next, n_left_to_next,

@@ -145,6 +145,9 @@ typedef struct
   /* For DP:  vector of DP path */
     BVT (clib_bihash) session_table;
 
+  /* Client keys include the access interface. Writers hold worker barrier. */
+  uword *client_session_by_key;
+
   /* Free vlib hw_if_indices */
   u32 *free_pppoe_session_hw_if_indices;
 
@@ -156,6 +159,7 @@ typedef struct
 
   /* Native discovery: worker-visible access-interface ownership map. */
   u32 *discovery_by_sw_if_index;
+  u32 *discovery_generation_by_sw_if_index;
 
   /* API message ID base */
   u16 msg_id_base;
@@ -211,6 +215,30 @@ pppoe_make_key (u8 * mac_address, u16 session_id)
   key.fields.session_id = session_id;
   clib_memcpy_fast (key.fields.mac, mac_address, sizeof (key.fields.mac));
   return key.raw;
+}
+
+typedef struct
+{
+  u64 peer_session;
+  u32 sw_if_index;
+  u32 pad;
+} pppoe_client_key_t;
+
+static_always_inline pppoe_client_key_t
+pppoe_client_key (u32 sw_if_index, u8 *peer, u16 sid)
+{
+  return (pppoe_client_key_t) {
+    .peer_session = pppoe_make_key (peer, sid),
+    .sw_if_index = sw_if_index,
+  };
+}
+
+static_always_inline u32
+pppoe_client_session_lookup (u32 sw_if_index, u8 *peer, u16 sid)
+{
+  pppoe_client_key_t key = pppoe_client_key (sw_if_index, peer, sid);
+  uword *p = hash_get_mem (pppoe_main.client_session_by_key, &key);
+  return p ? p[0] : ~0;
 }
 
 /**

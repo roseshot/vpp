@@ -189,6 +189,12 @@ VLIB_NODE_FN (pppoe_cp_dispatch_node) (vlib_main_t * vm,
     			           &bucket0, &result0);
 
               next0 = PPPOE_CP_NEXT_INTERFACE;
+              if (pem->cp_if_index == ~0)
+                {
+                  next0 = PPPOE_CP_NEXT_DROP;
+                  error0 = PPPOE_ERROR_CONTROL_PLANE;
+                  goto trace00;
+                }
               vnet_buffer(b0)->sw_if_index[VLIB_TX] = pem->cp_if_index;
             }
 

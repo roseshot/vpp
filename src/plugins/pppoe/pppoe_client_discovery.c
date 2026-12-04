@@ -53,6 +53,7 @@ typedef struct
  */
 static discovery_client_t *clients;
 static u64 next_host_uniq;
+static u32 next_generation;
 static u32 pending_packets;
 static vlib_node_registration_t pppoe_client_discovery_process;
 
@@ -221,8 +222,10 @@ discovery_parse_tags (discovery_client_t *c, const u8 *data, u16 len,
 }
 
 static void
-discovery_rx (vlib_main_t *vm, u32 bi)
+discovery_rx (vlib_main_t *vm, uword event)
 {
+  u32 bi = (u32) event;
+  u32 generation = (u64) event >> 32;
   vlib_buffer_t *b = vlib_get_buffer (vm, bi);
   discovery_client_t *c =
     discovery_find (vnet_buffer (b)->sw_if_index[VLIB_RX]);
@@ -231,7 +234,9 @@ discovery_rx (vlib_main_t *vm, u32 bi)
   u16 len, sid;
   u8 *tags = 0;
 
-  if (!c || b->current_length < sizeof (*eth) + sizeof (*ph) ||
+  if (!c || generation !=
+              pppoe_main.discovery_generation_by_sw_if_index[c->sw_if_index] ||
+      b->current_length < sizeof (*eth) + sizeof (*ph) ||
       (b->flags & VLIB_BUFFER_NEXT_PRESENT))
     goto done;
   if (eth->type != clib_host_to_net_u16 (ETHERNET_TYPE_PPPOE_DISCOVERY) ||
@@ -290,8 +295,19 @@ VLIB_NODE_FN (pppoe_client_discovery_input_node)
           vlib_buffer_free (vm, &from[i], 1);
           continue;
         }
+      vlib_buffer_t *b = vlib_get_buffer (vm, from[i]);
+      u32 sw_if_index = vnet_buffer (b)->sw_if_index[VLIB_RX];
+      if (!pppoe_client_discovery_enabled (sw_if_index))
+        {
+          clib_atomic_fetch_sub (&pending_packets, 1);
+          vlib_buffer_free (vm, &from[i], 1);
+          continue;
+        }
+      u64 generation =
+        pppoe_main.discovery_generation_by_sw_if_index[sw_if_index];
+      uword event = (generation << 32) | from[i];
       vlib_process_signal_event_mt (vm, pppoe_client_discovery_process.index,
-                                    DISC_EVENT_RX, from[i]);
+                                    DISC_EVENT_RX, event);
     }
   return frame->n_vectors;
 }
@@ -415,6 +431,9 @@ discovery_command (vlib_main_t *vm, unformat_input_t *input,
   vlib_worker_thread_barrier_sync (vm);
   vec_validate_init_empty (pppoe_main.discovery_by_sw_if_index, sw_if_index,
                            ~0);
+  vec_validate (pppoe_main.discovery_generation_by_sw_if_index, sw_if_index);
+  pppoe_main.discovery_generation_by_sw_if_index[sw_if_index] =
+    ++next_generation;
   pppoe_main.discovery_by_sw_if_index[sw_if_index] = c - clients;
   vlib_worker_thread_barrier_release (vm);
   vlib_process_signal_event (vm, pppoe_client_discovery_process.index,
