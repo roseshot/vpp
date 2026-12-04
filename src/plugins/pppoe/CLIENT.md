@@ -73,8 +73,21 @@ and publish the negotiated network-layer configuration on a managed PPPoE
 interface when each NCP opens. Do not combine probe or dial with a
 manually provisioned session on the same access interface.
 
-Next increments: complete LCP/auth/NCP event coverage, lifecycle failure
-testing, API and integration tests. New protocol
+LCP, IPCP and IPv6CP share the active negotiation state transitions in
+`pppoe_client_fsm.h` (RFC 1661 section 4.1). The state, not separate local
+and peer Ack flags, determines the negotiation progress. Configure restart
+timing and retry limits are shared. Unknown codes are rejected by the
+corresponding control protocol while negotiation is active, with the
+rejected packet bounded by the negotiated peer MRU and a separate
+Code-Reject identifier. Initial authentication and an in-service CHAP
+rechallenge are distinct: a pending rechallenge does not withdraw NCP
+state or forwarding; a failed or timed-out rechallenge tears down the link.
+
+Remaining work: the complete RFC 1661 administrative/lower-layer and
+termination event coverage, Max-Failure negotiation, per-family NCP
+lifecycle, additional options, lifecycle failure testing and interoperability
+tests. The shared FSM currently covers the active negotiation subset; link
+teardown is still owned by the discovery process. New protocol
 code should be written from RFCs using VPP pools, vectors and timers, without
 vendoring pppd or adding a new OpenSSL dependency.
 
