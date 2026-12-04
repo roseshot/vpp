@@ -47,6 +47,10 @@ typedef struct
   u8 dial;
   u8 local[6];
   u8 peer[6];
+  u8 *ac_name;
+  u8 *wanted_ac_name;
+  u8 wanted_ac_mac[6];
+  u8 wanted_ac_mac_set;
   u64 host_uniq;
   u16 session_id;
   u8 attempts;
@@ -132,6 +136,7 @@ discovery_restart (discovery_client_t *c)
       vlib_worker_thread_barrier_release (vm);
     }
   vec_free (c->padr_tags);
+  vec_free (c->ac_name);
   c->state = DISC_WAIT_PADO;
   c->lcp.state = PPPOE_LCP_DOWN;
   pppoe_auth_reset (&c->auth);
@@ -323,8 +328,37 @@ discovery_network_sync (discovery_client_t *c)
  * requires the client to echo in PADR.
  */
 static int
+discovery_ac_matches (const u8 *wanted_name, const u8 *wanted_mac,
+                      u8 mac_set, const u8 *name, const u8 *mac)
+{
+  return (!vec_len (wanted_name) ||
+          (vec_len (wanted_name) == vec_len (name) &&
+           !clib_memcmp (wanted_name, name, vec_len (wanted_name)))) &&
+         (!mac_set || !clib_memcmp (wanted_mac, mac, 6));
+}
+
+/* AC names originate on the wire; escape control bytes in CLI output. */
+static u8 *
+format_discovery_ac_name (u8 *s, va_list *args)
+{
+  const u8 *name = va_arg (*args, const u8 *);
+  if (!vec_len (name))
+    return format (s, "-");
+  s = format (s, "'");
+  for (uword i = 0; i < vec_len (name); i++)
+    {
+      u8 ch = name[i];
+      if (ch >= 0x20 && ch <= 0x7e && ch != 0x27 && ch != 0x5c)
+        s = format (s, "%c", ch);
+      else
+        s = format (s, "\\x%02x", ch);
+    }
+  return format (s, "'");
+}
+
+static int
 discovery_parse_tags (discovery_client_t *c, const u8 *data, u16 len,
-                      u8 require_ac, u8 **padr_tags)
+                      u8 require_ac, u8 **padr_tags, u8 **ac_name)
 {
   u8 have_host = 0, have_service = 0, have_ac = 0;
   u8 have_cookie = 0, have_relay = 0;
@@ -360,7 +394,11 @@ discovery_parse_tags (discovery_client_t *c, const u8 *data, u16 len,
           have_service = 1;
           break;
         case TAG_AC_NAME:
+          if (have_ac)
+            return 0;
           have_ac = 1;
+          if (n)
+            vec_add (*ac_name, data, n);
           break;
         case TAG_AC_COOKIE:
           if (have_cookie)
@@ -400,7 +438,7 @@ discovery_rx (vlib_main_t *vm, uword event)
   ethernet_header_t *eth = vlib_buffer_get_current (b);
   discovery_header_t *ph;
   u16 len, sid;
-  u8 *tags = 0;
+  u8 *tags = 0, *ac_name = 0;
 
   if (!c || generation !=
               pppoe_main.discovery_generation_by_sw_if_index[c->sw_if_index] ||
@@ -480,12 +518,17 @@ discovery_rx (vlib_main_t *vm, uword event)
     goto done;
 
   if (c->state == DISC_WAIT_PADO && ph->code == DISC_PADO && !sid &&
-      discovery_parse_tags (c, (u8 *) (ph + 1), len, 1, &tags))
+      discovery_parse_tags (c, (u8 *) (ph + 1), len, 1, &tags, &ac_name) &&
+      discovery_ac_matches (c->wanted_ac_name, c->wanted_ac_mac,
+                            c->wanted_ac_mac_set, ac_name, eth->src_address))
     {
       clib_memcpy_fast (c->peer, eth->src_address, 6);
       vec_free (c->padr_tags);
       c->padr_tags = tags;
       tags = 0;
+      vec_free (c->ac_name);
+      c->ac_name = ac_name;
+      ac_name = 0;
       /* A probe records an offer, but cannot allocate a session. Only an
        * explicit dial request may progress to PADR.
        */
@@ -497,7 +540,11 @@ discovery_rx (vlib_main_t *vm, uword event)
   else if (c->state == DISC_WAIT_PADS && ph->code == DISC_PADS &&
            sid && sid != 0xffff &&
            !clib_memcmp (eth->src_address, c->peer, 6) &&
-           discovery_parse_tags (c, (u8 *) (ph + 1), len, 0, &tags))
+           discovery_parse_tags (c, (u8 *) (ph + 1), len, 0, &tags,
+                                 &ac_name) &&
+           (!ac_name ||
+            discovery_ac_matches (c->ac_name, c->peer, 1, ac_name,
+                                  eth->src_address)))
     {
       c->session_id = sid;
       c->state = DISC_ESTABLISHED;
@@ -512,6 +559,7 @@ discovery_rx (vlib_main_t *vm, uword event)
 
 done:
   vec_free (tags);
+  vec_free (ac_name);
   vlib_buffer_free (vm, &bi, 1);
   clib_atomic_fetch_sub (&pending_packets, 1);
 }
@@ -640,6 +688,8 @@ discovery_remove (discovery_client_t *c)
   pppoe_main.discovery_by_sw_if_index[c->sw_if_index] = ~0;
   vlib_worker_thread_barrier_release (vm);
   vec_free (c->padr_tags);
+  vec_free (c->ac_name);
+  vec_free (c->wanted_ac_name);
   pppoe_auth_free (&c->auth);
   pool_put (clients, c);
 }
@@ -711,10 +761,31 @@ client_command (vlib_main_t *vm, unformat_input_t *input, u8 dial)
     return clib_error_return (0, "discovery does not accept dial options");
 
   pppoe_auth_t auth = { 0 };
+  u8 *wanted_ac_name = 0;
+  u8 wanted_ac_mac[6] = { 0 };
+  u8 wanted_ac_mac_set = 0;
   u8 default_route = 0;
   u32 echo_interval = 10, echo_failures = 3;
   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
     {
+      if (!wanted_ac_name &&
+          unformat (input, "ac-name %v", &wanted_ac_name))
+        {
+          if (!vec_len (wanted_ac_name))
+            {
+              vec_free (wanted_ac_name);
+              pppoe_auth_free (&auth);
+              return clib_error_return (0, "empty AC name");
+            }
+          continue;
+        }
+      if (!wanted_ac_mac_set &&
+          unformat (input, "ac-mac %U", unformat_ethernet_address,
+                    wanted_ac_mac))
+        {
+          wanted_ac_mac_set = 1;
+          continue;
+        }
       if (!auth.username && unformat (input, "username %v", &auth.username))
         continue;
       if (!auth.secret && unformat (input, "password %v", &auth.secret))
@@ -727,17 +798,30 @@ client_command (vlib_main_t *vm, unformat_input_t *input, u8 dial)
           default_route = 1;
           continue;
         }
+      vec_free (wanted_ac_name);
       pppoe_auth_free (&auth);
       return clib_error_return (0, "invalid client options");
     }
+  if (vec_len (wanted_ac_name) > DISC_MAX_PAYLOAD - 4 ||
+      (wanted_ac_mac_set &&
+       ((wanted_ac_mac[0] & 1) ||
+        !(wanted_ac_mac[0] | wanted_ac_mac[1] | wanted_ac_mac[2] |
+          wanted_ac_mac[3] | wanted_ac_mac[4] | wanted_ac_mac[5]))))
+    {
+      vec_free (wanted_ac_name);
+      pppoe_auth_free (&auth);
+      return clib_error_return (0, "invalid AC selector");
+    }
   if (!echo_failures || echo_failures > 255 || echo_interval > 3600)
     {
+      vec_free (wanted_ac_name);
       pppoe_auth_free (&auth);
       return clib_error_return (0, "invalid echo interval or failure count");
     }
   if (!!vec_len (auth.username) != !!vec_len (auth.secret) ||
       vec_len (auth.username) > 255 || vec_len (auth.secret) > 255)
     {
+      vec_free (wanted_ac_name);
       pppoe_auth_free (&auth);
       return clib_error_return (0, "expected username and password (1..255 bytes)");
     }
@@ -748,13 +832,19 @@ client_command (vlib_main_t *vm, unformat_input_t *input, u8 dial)
   u8 reuse_offer = c && c->state == DISC_OFFER &&
                    c->deadline > vlib_time_now (vm) &&
                    vnet_sw_interface_is_up (vnm, sw_if_index) &&
-                   !clib_memcmp (c->local, hw->hw_address, 6);
+                   !clib_memcmp (c->local, hw->hw_address, 6) &&
+                   discovery_ac_matches (wanted_ac_name, wanted_ac_mac,
+                                         wanted_ac_mac_set, c->ac_name,
+                                         c->peer);
   if (!c)
     {
       pool_get_zero (clients, c);
       c->network.sw_if_index = ~0;
     }
   c->dial = dial;
+  c->wanted_ac_name = wanted_ac_name;
+  c->wanted_ac_mac_set = wanted_ac_mac_set;
+  clib_memcpy_fast (c->wanted_ac_mac, wanted_ac_mac, 6);
   c->network.default_route = default_route;
   c->auth = auth;
   c->lcp.auth_supported = !!vec_len (auth.username);
@@ -806,6 +896,7 @@ VLIB_CLI_COMMAND (pppoe_client_discovery_command, static) = {
 VLIB_CLI_COMMAND (pppoe_client_dial_command, static) = {
   .path = "pppoe client dial",
   .short_help = "pppoe client dial start|stop interface <if> "
+                "[ac-name <name>] [ac-mac <mac>] "
                 "[username <user> password <secret>] [default-route] "
                 "[echo-interval <seconds>] [echo-failures <count>]",
   .function = dial_command,
@@ -822,12 +913,13 @@ show_discovery (vlib_main_t *vm, unformat_input_t *input,
       if (c->dial)
         continue;
       if (c->state == DISC_OFFER)
-        vlib_cli_output (vm, "%U state %s peer %U",
+        vlib_cli_output (vm, "%U state %s peer %U ac-name %U",
                          format_vnet_sw_if_index_name, vnet_get_main (),
                          c->sw_if_index,
                          c->deadline > vlib_time_now (vm) ?
                            "Offer" : "Offer-expired",
-                         format_ethernet_address, c->peer);
+                         format_ethernet_address, c->peer,
+                         format_discovery_ac_name, c->ac_name);
       else
         vlib_cli_output (vm, "%U state %s",
                          format_vnet_sw_if_index_name, vnet_get_main (),
@@ -854,6 +946,16 @@ show_dial (vlib_main_t *vm, unformat_input_t *input,
                      format_pppoe_auth_state, &c->auth,
                      format_pppoe_ncp_state, &c->ipcp,
                      format_pppoe_ncp_state, &c->ipv6cp);
+      vlib_cli_output (vm, "  ac-name %U selection %s",
+                       format_discovery_ac_name, c->ac_name,
+                       c->wanted_ac_name || c->wanted_ac_mac_set ?
+                         "explicit" : "auto");
+      if (c->wanted_ac_name)
+        vlib_cli_output (vm, "  requested-ac-name %U",
+                         format_discovery_ac_name, c->wanted_ac_name);
+      if (c->wanted_ac_mac_set)
+        vlib_cli_output (vm, "  requested-ac-mac %U",
+                         format_ethernet_address, c->wanted_ac_mac);
       if (c->network.sw_if_index != ~0)
         vlib_cli_output (vm, "  network-interface %U ip4 %s ip6 %s default-route %s",
                          format_vnet_sw_if_index_name, vnet_get_main (),

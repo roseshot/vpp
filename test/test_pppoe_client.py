@@ -86,6 +86,61 @@ class TestPPPoEClient(VppTestCase):
         """Probe without allocating a session, then explicitly dial"""
         self.native_discovery(probe=True)
 
+    def test_dial_ac_selection(self):
+        """An explicit selector rejects unrelated offers, including cached ones"""
+        self.create_pg_interfaces(range(1))
+        wan = self.pg0
+        wan.admin_up()
+        self.pg_enable_capture(self.pg_interfaces)
+        probe = f"pppoe client discovery start interface {wan.name}"
+        dial = (
+            f"pppoe client dial start interface {wan.name} "
+            f"ac-name target-ac ac-mac {wan.remote_mac}"
+        )
+        self.vapi.cli(probe)
+        try:
+            padi = wan.get_capture(1, timeout=2)[0]
+            token = self.find_tag(padi, 0x0103)
+
+            def offer(name, mac, host):
+                return (
+                    Ether(src=mac, dst=wan.local_mac, type=0x8863)
+                    / PPPoED(code=0x07, sessionid=0)
+                    / Raw(self.tag(0x0101) + self.tag(0x0103, host)
+                          + self.tag(0x0102, name)
+                          + self.tag(0x0104, b"cookie-" + name))
+                )
+
+            self.send_and_assert_no_replies(
+                wan, [offer(b"other-ac", wan.remote_mac, token)], timeout=0.2
+            )
+            self.assertIn("ac-name 'other-ac'",
+                          self.vapi.cli("show pppoe client discovery"))
+            self.pg_enable_capture(self.pg_interfaces)
+            self.vapi.cli(dial)
+            fresh = wan.get_capture(1, timeout=2)[0]
+            self.assertEqual(fresh[PPPoED].code, 0x09)
+            token2 = self.find_tag(fresh, 0x0103)
+            self.assertNotEqual(token, token2)
+
+            wrong_name = offer(b"other-ac", wan.remote_mac, token2)
+            wrong_mac = offer(b"target-ac", "02:00:00:00:00:fe", token2)
+            good = offer(b"target-ac", wan.remote_mac, token2)
+            padr = self.send_and_expect(
+                wan, [wrong_name, wrong_mac, good], wan, n_rx=1
+            )[0]
+            self.assertEqual(padr[PPPoED].code, 0x19)
+            self.assertEqual(padr[Ether].dst.lower(), wan.remote_mac.lower())
+            self.assertEqual(self.find_tag(padr, 0x0104), b"cookie-target-ac")
+            state = self.vapi.cli("show pppoe client dial")
+            self.assertIn("ac-name 'target-ac' selection explicit", state)
+            self.assertIn("requested-ac-name 'target-ac'", state)
+        finally:
+            if wan.name in self.vapi.cli("show pppoe client dial"):
+                self.vapi.cli(f"pppoe client dial stop interface {wan.name}")
+            elif wan.name in self.vapi.cli("show pppoe client discovery"):
+                self.vapi.cli(f"pppoe client discovery stop interface {wan.name}")
+
     def test_native_pap(self):
         """Discovery, LCP and PAP authentication"""
         self.native_discovery(0xC023)
@@ -130,6 +185,7 @@ class TestPPPoEClient(VppTestCase):
                 self.send_and_assert_no_replies(wan, [pado])
                 state = self.vapi.cli("show pppoe client discovery")
                 self.assertIn("state Offer", state)
+                self.assertIn("ac-name 'test-ac'", state)
                 self.assertIn(wan.remote_mac.lower(), state.lower())
                 self.assertNotIn(wan.name, self.vapi.cli("show pppoe client dial"))
                 self.assertNotIn("client-mode", self.vapi.cli("show pppoe session"))
@@ -141,6 +197,8 @@ class TestPPPoEClient(VppTestCase):
             else:
                 padr = self.send_and_expect(wan, [pado], wan)[0]
             self.assertEqual(padr[PPPoED].code, 0x19)
+            self.assertIn("ac-name 'test-ac' selection auto",
+                          self.vapi.cli("show pppoe client dial"))
             self.assertEqual(self.find_tag(padr, 0x0103), token)
             self.assertEqual(self.find_tag(padr, 0x0104), cookie)
             self.assertEqual(self.find_tag(padr, 0x0110), relay)

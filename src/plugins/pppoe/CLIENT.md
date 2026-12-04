@@ -46,6 +46,22 @@ PADI if none is available. It sends PADR, matches Host-Uniq, echoes
 AC-Cookie and Relay-Session-ID, records a successful PADS, handles PADT,
 and retries using a VLIB process. Probe and dial cannot concurrently own
 the same interface; discovery stop cannot stop an active dial.
+
+AC selection is optional:
+
+```
+pppoe client dial start interface <ethernet-if> ac-name <name>
+pppoe client dial start interface <ethernet-if> ac-mac <mac>
+pppoe client dial start interface <ethernet-if> ac-name <name> ac-mac <mac>
+```
+
+With no selector, the first valid PADO is selected automatically. AC-Name
+is matched exactly (case-sensitive) and AC-MAC is matched against the
+Ethernet source. If both are supplied, both must match. A cached probe
+offer is reused only when it satisfies the requested selectors. Otherwise
+a new PADI is sent. Selectors persist across automatic redial; there is
+no fallback to a different AC. Show output includes the offered AC name,
+peer MAC and dial selection mode.
 Discovery input is handed to the main thread with a bounded pending-buffer
 count. PADS starts the native LCP negotiation subset (RFC 1661). LCP requires
 an exact Configure-Ack of our request and acknowledgement of the peer's
