@@ -33,10 +33,14 @@ format_pppoe_session (u8 * s, va_list * args)
   pppoe_session_t *t = va_arg (*args, pppoe_session_t *);
   pppoe_main_t *pem = &pppoe_main;
 
-  s = format (s, "[%d] sw-if-index %d client-ip %U session-id %d ",
-	      t - pem->sessions, t->sw_if_index,
-	      format_ip46_address, &t->client_ip, IP46_TYPE_ANY,
-	      t->session_id);
+  if (t->is_client)
+    s = format (s, "[%d] sw-if-index %d client-mode session-id %d ",
+                t - pem->sessions, t->sw_if_index, t->session_id);
+  else
+    s = format (s, "[%d] sw-if-index %d client-ip %U session-id %d ",
+                t - pem->sessions, t->sw_if_index,
+                format_ip46_address, &t->client_ip, IP46_TYPE_ANY,
+                t->session_id);
 
   s = format (s, "encap-if-index %d decap-fib-index %d\n",
 	      t->encap_if_index, t->decap_fib_index);
@@ -304,25 +308,53 @@ int vnet_pppoe_add_del_session
       pfx.fp_proto = FIB_PROTOCOL_IP6;
     }
 
-  /* Get encap_if_index and local mac address from link_table */
-  pppoe_lookup_1 (&pem->link_table, &cached_key, &cached_result,
-		  a->client_mac, 0, &key, &bucket, &result);
-  a->encap_if_index = result.fields.sw_if_index;
+  /* Server sessions retain learned access interfaces; clients do not learn. */
+  if (!a->is_client)
+    {
+      pppoe_lookup_1 (&pem->link_table, &cached_key, &cached_result,
+                      a->client_mac, 0, &key, &bucket, &result);
+      a->encap_if_index = result.fields.sw_if_index;
+    }
 
-  if (a->encap_if_index == ~0)
+  if (!vnet_sw_interface_is_api_valid (vnm, a->encap_if_index))
     return VNET_API_ERROR_INVALID_SW_IF_INDEX;
 
   si = vnet_get_sw_interface (vnm, a->encap_if_index);
-  hi = vnet_get_hw_interface (vnm, si->hw_if_index);
+  hi = vnet_get_sup_hw_interface (vnm, a->encap_if_index);
+  if (a->is_client &&
+      (si->type != VNET_SW_INTERFACE_TYPE_HARDWARE ||
+       hi->hw_class_index != ethernet_hw_interface_class.index ||
+       vec_len (hi->hw_address) != 6 || !a->session_id ||
+       a->session_id == 0xffff || (a->client_mac[0] & 1) ||
+       !(a->client_mac[0] | a->client_mac[1] | a->client_mac[2] |
+         a->client_mac[3] | a->client_mac[4] | a->client_mac[5])))
+    return VNET_API_ERROR_INVALID_VALUE;
+
+  /* The one-entry cache belongs to a single table. */
+  cached_key.raw = cached_result.raw = ~0;
 
   /* lookup session_table */
   pppoe_lookup_1 (&pem->session_table, &cached_key, &cached_result,
 		  a->client_mac, clib_host_to_net_u16 (a->session_id),
 		  &key, &bucket, &result);
 
-  /* learn client session */
-  pppoe_learn_process (&pem->session_table, a->encap_if_index,
-		       &key, &cached_key, &bucket, &result);
+  /* Do not let a legacy server operation mutate a client session.
+   * The shared table still requires unique peer MAC/session ID pairs.
+   */
+  if (result.fields.session_index != ~0)
+    {
+      t = pool_elt_at_index (pem->sessions, result.fields.session_index);
+      if (t->is_client != a->is_client ||
+          (a->is_client && t->encap_if_index != a->encap_if_index))
+        return a->is_add ? VNET_API_ERROR_TUNNEL_EXIST :
+                          VNET_API_ERROR_NO_SUCH_ENTRY;
+    }
+
+  if (a->is_client)
+    result.fields.sw_if_index = a->encap_if_index;
+  else
+    pppoe_learn_process (&pem->session_table, a->encap_if_index,
+                         &key, &cached_key, &bucket, &result);
 
   if (a->is_add)
     {
@@ -331,13 +363,15 @@ int vnet_pppoe_add_del_session
 	return VNET_API_ERROR_TUNNEL_EXIST;
 
       /*if not set explicitly, default to ip4 */
-      if (!pppoe_decap_next_is_valid (pem, is_ip6, a->decap_fib_index))
+      if (!a->is_client &&
+          !pppoe_decap_next_is_valid (pem, is_ip6, a->decap_fib_index))
 	return VNET_API_ERROR_INVALID_DECAP_NEXT;
 
       pool_get_aligned (pem->sessions, t, CLIB_CACHE_LINE_BYTES);
       clib_memset (t, 0, sizeof (*t));
 
-      clib_memcpy (t->local_mac, hi->hw_address, vec_len (hi->hw_address));
+      clib_memcpy (t->local_mac, hi->hw_address, 6);
+      t->is_client = a->is_client;
 
       /* copy from arg structure */
 #define _(x) t->x = a->x;
@@ -400,8 +434,9 @@ int vnet_pppoe_add_del_session
       vnet_set_interface_l3_output_node (vnm->vlib_main, sw_if_index,
 					 (u8 *) "tunnel-output");
 
-      /* add reverse route for client ip */
-      fib_table_entry_path_add (a->decap_fib_index, &pfx,
+      /* A client owns its local address and routes; no BNG host route. */
+      if (!a->is_client)
+        fib_table_entry_path_add (a->decap_fib_index, &pfx,
 				pppoe_fib_src, FIB_ENTRY_FLAG_NONE,
 				fib_proto_to_dpo (pfx.fp_proto),
 				&pfx.fp_addr, sw_if_index, ~0,
@@ -426,15 +461,23 @@ int vnet_pppoe_add_del_session
 
       pem->session_index_by_sw_if_index[t->sw_if_index] = ~0;
 
-      /* update pppoe fib with session_inde=~0x */
-      result.fields.session_index = ~0;
-      pppoe_update_1 (&pem->session_table,
-		      a->client_mac, clib_host_to_net_u16 (a->session_id),
-		      &key, &bucket, &result);
+      if (a->is_client)
+        {
+          BVT (clib_bihash_kv) kv = { .key = key.raw };
+          BV (clib_bihash_add_del) (&pem->session_table, &kv, 0);
+        }
+      else
+        {
+          result.fields.session_index = ~0;
+          pppoe_update_1 (&pem->session_table, a->client_mac,
+                          clib_host_to_net_u16 (a->session_id), &key,
+                          &bucket, &result);
+        }
 
 
-      /* delete reverse route for client ip */
-      fib_table_entry_path_remove (a->decap_fib_index, &pfx,
+      /* delete reverse route for server-side client ip */
+      if (!a->is_client)
+        fib_table_entry_path_remove (a->decap_fib_index, &pfx,
 				   pppoe_fib_src,
 				   fib_proto_to_dpo (pfx.fp_proto),
 				   &pfx.fp_addr,
@@ -603,6 +646,69 @@ VLIB_CLI_COMMAND (create_pppoe_session_command, static) = {
   "create pppoe session client-ip <client-ip> session-id <nn>"
   " client-mac <client-mac> [decap-vrf-id <nn>] [del]",
   .function = pppoe_add_del_session_command_fn,
+};
+
+
+/* Attach an already negotiated session, without importing a PPP stack. */
+static clib_error_t *
+pppoe_client_session_command_fn (vlib_main_t *vm, unformat_input_t *input,
+                                 vlib_cli_command_t *cmd)
+{
+  vnet_main_t *vnm = vnet_get_main ();
+  unformat_input_t line;
+  vnet_pppoe_add_del_session_args_t a = {
+    .is_add = 1,
+    .is_client = 1,
+    .encap_if_index = ~0,
+  };
+  u32 sid = 0, sw_if_index;
+  u8 peer_set = 0;
+  clib_error_t *error = 0;
+  int rv;
+
+  if (!unformat_user (input, unformat_line_input, &line))
+    return clib_error_return (0, "expected access interface, peer MAC and session ID");
+  while (unformat_check_input (&line) != UNFORMAT_END_OF_INPUT)
+    {
+      if (unformat (&line, "interface %U", unformat_vnet_sw_interface,
+                    vnm, &a.encap_if_index))
+        ;
+      else if (unformat (&line, "peer-mac %U", unformat_ethernet_address,
+                         a.client_mac))
+        peer_set = 1;
+      else if (unformat (&line, "session-id %u", &sid))
+        ;
+      else if (unformat (&line, "del"))
+        a.is_add = 0;
+      else
+        {
+          error = clib_error_return (0, "unknown input: %U",
+                                     format_unformat_error, &line);
+          goto done;
+        }
+    }
+  if (a.encap_if_index == ~0 || !peer_set || !sid || sid >= 0xffff)
+    {
+      error = clib_error_return (0, "interface, peer-mac and session-id 1..65534 required");
+      goto done;
+    }
+
+  a.session_id = sid;
+  rv = vnet_pppoe_add_del_session (&a, &sw_if_index);
+  if (rv)
+    error = clib_error_return (0, "client session operation failed: %d", rv);
+  else if (a.is_add)
+    vlib_cli_output (vm, "%U", format_vnet_sw_if_index_name, vnm, sw_if_index);
+
+done:
+  unformat_free (&line);
+  return error;
+}
+
+VLIB_CLI_COMMAND (create_pppoe_client_session_command, static) = {
+  .path = "create pppoe client session",
+  .short_help = "create pppoe client session interface <if> peer-mac <mac> session-id <id> [del]",
+  .function = pppoe_client_session_command_fn,
 };
 
 static clib_error_t *

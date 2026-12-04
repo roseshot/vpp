@@ -104,7 +104,8 @@ vl_api_pppoe_session_dump_t_handler (vl_api_pppoe_session_dump_t * mp)
     {
       pool_foreach (t, pem->sessions)
        {
-        send_pppoe_session_details(t, reg, mp->context);
+        if (!t->is_client)
+          send_pppoe_session_details(t, reg, mp->context);
       }
     }
   else
@@ -115,7 +116,8 @@ vl_api_pppoe_session_dump_t_handler (vl_api_pppoe_session_dump_t * mp)
 	  return;
 	}
       t = &pem->sessions[pem->session_index_by_sw_if_index[sw_if_index]];
-      send_pppoe_session_details (t, reg, mp->context);
+      if (!t->is_client)
+        send_pppoe_session_details (t, reg, mp->context);
     }
 }
 

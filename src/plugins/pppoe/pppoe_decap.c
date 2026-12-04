@@ -161,6 +161,16 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
 	  t0 = pool_elt_at_index (pem->sessions,
 				  result0.fields.session_index);
 
+          if (PREDICT_FALSE (t0->is_client &&
+              (vnet_buffer (b0)->sw_if_index[VLIB_RX] != t0->encap_if_index ||
+               clib_memcmp (h0->dst_address, t0->local_mac, 6))))
+            {
+              error0 = PPPOE_ERROR_NO_SUCH_SESSION;
+              next0 = PPPOE_INPUT_NEXT_DROP;
+              goto trace0;
+            }
+
+
 	  /* Pop Eth and PPPoE header */
 	  vlan0 == 0 ?
 	  	vlib_buffer_advance(b0, sizeof(*h0)+sizeof(*pppoe0))
@@ -257,6 +267,16 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
 
 	  t1 = pool_elt_at_index (pem->sessions,
 				  result1.fields.session_index);
+
+          if (PREDICT_FALSE (t1->is_client &&
+              (vnet_buffer (b1)->sw_if_index[VLIB_RX] != t1->encap_if_index ||
+               clib_memcmp (h1->dst_address, t1->local_mac, 6))))
+            {
+              error1 = PPPOE_ERROR_NO_SUCH_SESSION;
+              next1 = PPPOE_INPUT_NEXT_DROP;
+              goto trace1;
+            }
+
 
 	  /* Pop Eth and PPPoE header */
 	  vlan1 == 0 ?
@@ -385,6 +405,16 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
 
 	  t0 = pool_elt_at_index (pem->sessions,
 				  result0.fields.session_index);
+
+          if (PREDICT_FALSE (t0->is_client &&
+              (vnet_buffer (b0)->sw_if_index[VLIB_RX] != t0->encap_if_index ||
+               clib_memcmp (h0->dst_address, t0->local_mac, 6))))
+            {
+              error0 = PPPOE_ERROR_NO_SUCH_SESSION;
+              next0 = PPPOE_INPUT_NEXT_DROP;
+              goto trace00;
+            }
+
 
 	  /* Pop Eth and PPPoE header */
 	  vlan0 == 0 ?

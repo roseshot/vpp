@@ -40,6 +40,8 @@ typedef struct
 
   /* pppoe session_id in HOST byte order */
   u16 session_id;
+  /* Client sessions use an explicitly configured peer and access interface. */
+  u8 is_client;
 
   /* session client addresses */
   ip46_address_t client_ip;
@@ -170,6 +172,7 @@ typedef struct
 {
   u8 is_add;
   u8 is_ip6;
+  u8 is_client;
   u16 session_id;
   ip46_address_t client_ip;
   u32 encap_if_index;
@@ -193,29 +196,11 @@ int pppoe_add_del_cp (u32 cp_if_index, u8 is_add);
 always_inline u64
 pppoe_make_key (u8 * mac_address, u16 session_id)
 {
-  u64 temp;
+  pppoe_entry_key_t key;
 
-  /*
-   * The mac address in memory is A:B:C:D:E:F
-   * The session_id in register is H:L
-   */
-#if CLIB_ARCH_IS_LITTLE_ENDIAN
-  /*
-   * Create the in-register key as F:E:D:C:B:A:H:L
-   * In memory the key is L:H:A:B:C:D:E:F
-   */
-  temp = *((u64 *) (mac_address)) << 16;
-  temp = (temp & ~0xffff) | (u64) (session_id);
-#else
-  /*
-   * Create the in-register key as H:L:A:B:C:D:E:F
-   * In memory the key is H:L:A:B:C:D:E:F
-   */
-  temp = *((u64 *) (mac_address)) >> 16;
-  temp = temp | (((u64) session_id) << 48);
-#endif
-
-  return temp;
+  key.fields.session_id = session_id;
+  clib_memcpy_fast (key.fields.mac, mac_address, sizeof (key.fields.mac));
+  return key.raw;
 }
 
 /**
