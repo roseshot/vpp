@@ -15,6 +15,7 @@
 #include <vlib/api/api.h>
 
 #include <pppoe/pppoe.h>
+#include <pppoe/pppoe_client_control.h>
 
 #include <pppoe/pppoe.api_enum.h>
 #include <pppoe/pppoe.api_types.h>
@@ -133,6 +134,178 @@ vl_api_pppoe_add_del_cp_t_handler (vl_api_pppoe_add_del_cp_t * mp)
   REPLY_MACRO_END (VL_API_PPPOE_ADD_DEL_CP_REPLY);
 }
 
+/* The API uses host-order generated handlers, as do the existing server
+ * messages. Fixed-size byte arrays are length checked before copying.
+ */
+static int
+client_api_decode_ac (pppoe_client_ac_t *ac, u8 mac_set, const u8 *mac,
+                      u16 len, const u8 *name)
+{
+  if (len > 1490)
+    return VNET_API_ERROR_INVALID_VALUE;
+  ac->mac_set = mac_set;
+  clib_memcpy_fast (ac->mac, mac, 6);
+  if (len)
+    vec_add (ac->name, name, len);
+  return 0;
+}
+
+static void
+client_api_wipe (u8 *bytes, uword len)
+{
+  volatile u8 *p = bytes;
+  while (len--)
+    *p++ = 0;
+}
+
+static void
+vl_api_pppoe_client_config_t_handler (vl_api_pppoe_client_config_t *mp)
+{
+  pppoe_main_t *pem = &pppoe_main;
+  vl_api_pppoe_client_config_reply_t *rmp;
+  pppoe_client_config_t cfg = {
+    .default_route = mp->default_route,
+    .echo_interval = mp->echo_interval,
+    .echo_failures = mp->echo_failures,
+  };
+  int rv = 0;
+  if (!vnet_sw_interface_is_api_valid (vnet_get_main (), mp->sw_if_index))
+    rv = VNET_API_ERROR_INVALID_SW_IF_INDEX;
+  else if (!mp->is_add)
+    rv = vnet_get_api_error_and_free (pppoe_client_configure (
+      vlib_get_main (), mp->sw_if_index, 0, 1));
+  else
+    {
+      rv = client_api_decode_ac (&cfg.ac, mp->ac_mac_set, mp->ac_mac,
+                                 mp->ac_name_len, mp->ac_name);
+      if (!rv)
+        {
+          if (mp->username_len)
+            vec_add (cfg.username, mp->username, mp->username_len);
+          if (mp->password_len)
+            vec_add (cfg.password, mp->password, mp->password_len);
+          rv = vnet_get_api_error_and_free (pppoe_client_configure (
+            vlib_get_main (), mp->sw_if_index, &cfg, 0));
+        }
+    }
+  client_api_wipe (cfg.password, vec_len (cfg.password));
+  vec_free (cfg.password);
+  vec_free (cfg.username);
+  vec_free (cfg.ac.name);
+  client_api_wipe (mp->password, sizeof (mp->password));
+  REPLY_MACRO_END (VL_API_PPPOE_CLIENT_CONFIG_REPLY);
+}
+
+static void
+vl_api_pppoe_client_discover_t_handler (vl_api_pppoe_client_discover_t *mp)
+{
+  pppoe_main_t *pem = &pppoe_main;
+  vl_api_pppoe_client_discover_reply_t *rmp;
+  int rv = VNET_API_ERROR_INVALID_SW_IF_INDEX;
+  if (vnet_sw_interface_is_api_valid (vnet_get_main (), mp->sw_if_index))
+    rv = vnet_get_api_error_and_free (pppoe_client_discover (
+      vlib_get_main (), mp->sw_if_index, mp->stop));
+  REPLY_MACRO_END (VL_API_PPPOE_CLIENT_DISCOVER_REPLY);
+}
+
+static void
+vl_api_pppoe_client_dial_t_handler (vl_api_pppoe_client_dial_t *mp)
+{
+  pppoe_main_t *pem = &pppoe_main;
+  vl_api_pppoe_client_dial_reply_t *rmp;
+  pppoe_client_ac_t ac = { 0 };
+  int rv = VNET_API_ERROR_INVALID_SW_IF_INDEX;
+  if (vnet_sw_interface_is_api_valid (vnet_get_main (), mp->sw_if_index))
+    {
+      rv = client_api_decode_ac (&ac, mp->ac_mac_set, mp->ac_mac,
+                                 mp->ac_name_len, mp->ac_name);
+      if (!rv)
+        rv = vnet_get_api_error_and_free (pppoe_client_dial (
+          vlib_get_main (), mp->sw_if_index,
+          ac.name || ac.mac_set ? &ac : 0));
+    }
+  vec_free (ac.name);
+  REPLY_MACRO_END (VL_API_PPPOE_CLIENT_DIAL_REPLY);
+}
+
+static void
+vl_api_pppoe_client_disconnect_t_handler (vl_api_pppoe_client_disconnect_t *mp)
+{
+  pppoe_main_t *pem = &pppoe_main;
+  vl_api_pppoe_client_disconnect_reply_t *rmp;
+  int rv = VNET_API_ERROR_INVALID_SW_IF_INDEX;
+  if (vnet_sw_interface_is_api_valid (vnet_get_main (), mp->sw_if_index))
+    rv = vnet_get_api_error_and_free (pppoe_client_disconnect (
+      vlib_get_main (), mp->sw_if_index));
+  REPLY_MACRO_END (VL_API_PPPOE_CLIENT_DISCONNECT_REPLY);
+}
+
+typedef struct
+{
+  vl_api_registration_t *reg;
+  u32 context;
+} client_api_walk_ctx_t;
+
+static void
+client_api_details (const pppoe_client_status_t *s, void *arg)
+{
+  client_api_walk_ctx_t *ctx = arg;
+  vl_api_pppoe_client_details_t *rmp = vl_msg_api_alloc (sizeof (*rmp));
+  if (!rmp)
+    return;
+  clib_memset (rmp, 0, sizeof (*rmp));
+  rmp->_vl_msg_id = VL_API_PPPOE_CLIENT_DETAILS + pppoe_main.msg_id_base;
+  rmp->context = ctx->context;
+  switch (s->state)
+    {
+#define _(n) case PPPOE_STATUS_##n: rmp->state = PPPOE_CLIENT_STATE_##n; break
+      _ (CONFIGURED); _ (WAIT_PADO); _ (WAIT_PADS); _ (SESSION);
+      _ (OFFER); _ (NO_OFFER); _ (OFFER_EXPIRED);
+#undef _
+    }
+#define _(field) rmp->field = s->field
+  _ (sw_if_index); _ (network_sw_if_index); _ (configured);
+  _ (runtime); _ (dial); _ (authentication_configured); _ (default_route);
+  _ (echo_interval); _ (echo_failures); _ (session_id);
+  _ (local_mru); _ (peer_mru); _ (lcp_opened); _ (auth_complete);
+  _ (ip4_up); _ (ip6_up); _ (padi_tx); _ (pado_rx); _ (padr_tx);
+  _ (pads_rx); _ (padt_tx); _ (padt_rx); _ (ppp_tx); _ (ppp_rx);
+#undef _
+  rmp->configured_ac_mac_set = s->configured_ac.mac_set;
+  rmp->requested_ac_mac_set = s->requested_ac.mac_set;
+  clib_memcpy_fast (rmp->configured_ac_mac, s->configured_ac.mac, 6);
+  clib_memcpy_fast (rmp->requested_ac_mac, s->requested_ac.mac, 6);
+  clib_memcpy_fast (rmp->peer_mac, s->selected_ac.mac, 6);
+#define _(field, source)                                                          \
+  do                                                                             \
+    {                                                                            \
+      rmp->field##_len = clib_min (vec_len (source), sizeof (rmp->field));        \
+      if (rmp->field##_len)                                                       \
+        clib_memcpy_fast (rmp->field, source, rmp->field##_len);                   \
+    }                                                                            \
+  while (0)
+  _ (configured_ac_name, s->configured_ac.name);
+  _ (requested_ac_name, s->requested_ac.name);
+  _ (ac_name, s->selected_ac.name);
+#undef _
+  clib_memcpy_fast (rmp->local_ip4, s->local_ip4, 4);
+  clib_memcpy_fast (rmp->peer_ip4, s->peer_ip4, 4);
+  clib_memcpy_fast (rmp->local_ip6, s->local_ip6, 16);
+  vl_api_send_msg_end (ctx->reg, rmp);
+}
+
+static void
+vl_api_pppoe_client_dump_t_handler (vl_api_pppoe_client_dump_t *mp)
+{
+  client_api_walk_ctx_t ctx = {
+    .reg = vl_api_client_index_to_registration (mp->client_index),
+    .context = mp->context,
+  };
+  if (ctx.reg)
+    pppoe_client_walk (vlib_get_main (), mp->sw_if_index,
+                       client_api_details, &ctx);
+}
+
 #include <pppoe/pppoe.api.c>
 static clib_error_t *
 pppoe_api_hookup (vlib_main_t * vm)
@@ -140,6 +313,17 @@ pppoe_api_hookup (vlib_main_t * vm)
   pppoe_main_t *pem = &pppoe_main;
 
   pem->msg_id_base = setup_message_id_table ();
+  /* The current generator's registration still sets traced/replay on
+   * requests by default. Explicitly protect this credential-bearing
+   * message in addition to its dont_trace schema annotation.
+   */
+  vl_api_msg_data_t *m = vl_api_get_msg_data (
+    vlibapi_get_main (), pem->msg_id_base + VL_API_PPPOE_CLIENT_CONFIG);
+  if (m)
+    {
+      m->trace_enable = 0;
+      m->replay_allowed = 0;
+    }
   return 0;
 }
 

@@ -37,3 +37,35 @@ clib_error_t *pppoe_client_disconnect (vlib_main_t *vm, u32 sw_if_index);
 void pppoe_client_show (vlib_main_t *vm, u32 sw_if_index, u8 verbose);
 void pppoe_client_show_discovery (vlib_main_t *vm, u32 sw_if_index);
 void pppoe_client_show_statistics (vlib_main_t *vm, u32 sw_if_index);
+
+/* Read-only snapshot valid only for the duration of the synchronous callback.
+ * No credentials are exposed. The enum is an explicit external mapping.
+ */
+typedef enum
+{
+  PPPOE_STATUS_CONFIGURED,
+  PPPOE_STATUS_WAIT_PADO,
+  PPPOE_STATUS_WAIT_PADS,
+  PPPOE_STATUS_SESSION,
+  PPPOE_STATUS_OFFER,
+  PPPOE_STATUS_NO_OFFER,
+  PPPOE_STATUS_OFFER_EXPIRED,
+} pppoe_client_status_state_t;
+
+typedef struct
+{
+  u32 sw_if_index, network_sw_if_index;
+  pppoe_client_status_state_t state;
+  u8 configured, runtime, dial, authentication_configured, default_route;
+  u32 echo_interval, echo_failures;
+  pppoe_client_ac_t configured_ac, requested_ac, selected_ac;
+  u16 session_id, local_mru, peer_mru;
+  u8 lcp_opened, auth_complete, ip4_up, ip6_up;
+  u8 local_ip4[4], peer_ip4[4], local_ip6[16];
+  u64 padi_tx, pado_rx, padr_tx, pads_rx, padt_tx, padt_rx, ppp_tx, ppp_rx;
+} pppoe_client_status_t;
+
+typedef void (*pppoe_client_status_cb_t) (const pppoe_client_status_t *status,
+                                         void *ctx);
+void pppoe_client_walk (vlib_main_t *vm, u32 sw_if_index,
+                        pppoe_client_status_cb_t cb, void *ctx);

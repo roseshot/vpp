@@ -13,7 +13,7 @@
  * limitations under the License.
  */
 
-option version = "2.0.0";
+option version = "2.1.0";
 import "vnet/interface_types.api";
 import "vnet/ethernet/ethernet_types.api";
 import "vnet/ip/ip_types.api";
@@ -108,6 +108,134 @@ define pppoe_add_del_cp_reply
 {
   u32 context;
   i32 retval;
+};
+
+/** Client configuration is independent of dialing. is_add replaces the full
+ * configuration; deletion requires the dial to be disconnected. Credentials
+ * and AC names are byte strings with explicit lengths. Neither credential
+ * is included in details. echo_interval 0 disables active LCP probing;
+ * echo_failures must be 1..255. Defaults in the CLI are 10 and 3.
+ */
+dont_trace autoreply define pppoe_client_config
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  bool is_add;
+  bool default_route;
+  u32 echo_interval;
+  u32 echo_failures;
+  u8 username_len;
+  u8 username[255];
+  u8 password_len;
+  u8 password[255];
+  bool ac_mac_set;
+  vl_api_mac_address_t ac_mac;
+  u16 ac_name_len;
+  u8 ac_name[1490];
+};
+
+/** Start or stop a probe (PADI/PADO only). */
+autoreply define pppoe_client_discover
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  bool stop;
+};
+
+/** Start an asynchronous dial. Selectors replace configured selectors
+ * for this runtime if either is supplied; otherwise use configuration.
+ */
+autoreply define pppoe_client_dial
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  bool ac_mac_set;
+  vl_api_mac_address_t ac_mac;
+  u16 ac_name_len;
+  u8 ac_name[1490];
+};
+
+/** Stop the dial, including redial, retaining configuration. */
+autoreply define pppoe_client_disconnect
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+};
+
+/** Stable external discovery/runtime state, independent of FSM numbering. */
+enum pppoe_client_state : u8
+{
+  PPPOE_CLIENT_STATE_CONFIGURED = 0,
+  PPPOE_CLIENT_STATE_WAIT_PADO = 1,
+  PPPOE_CLIENT_STATE_WAIT_PADS = 2,
+  PPPOE_CLIENT_STATE_SESSION = 3,
+  PPPOE_CLIENT_STATE_OFFER = 4,
+  PPPOE_CLIENT_STATE_NO_OFFER = 5,
+  PPPOE_CLIENT_STATE_OFFER_EXPIRED = 6,
+};
+
+/** Filter on access sw_if_index, or ~0 for all clients/probes. */
+define pppoe_client_dump
+{
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index [default=0xffffffff];
+};
+
+/** One row per configured or active access interface. A configured-only
+ * row has runtime=false. SESSION means PADS received, not IP forwarding.
+ * ip4_up/ip6_up identify enabled forwarding. network_sw_if_index is ~0
+ * until an interface is published. Selected/requested/configured AC names
+ * are byte arrays with explicit lengths. No credentials are returned.
+ * Counters count accepted discovery or submitted/received control
+ * packets in the current runtime and are cleared on disconnect.
+ */
+define pppoe_client_details
+{
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  vl_api_interface_index_t network_sw_if_index;
+  vl_api_pppoe_client_state_t state;
+  bool configured;
+  bool runtime;
+  bool dial;
+  bool authentication_configured;
+  bool default_route;
+  u32 echo_interval;
+  u32 echo_failures;
+  bool configured_ac_mac_set;
+  vl_api_mac_address_t configured_ac_mac;
+  u16 configured_ac_name_len;
+  u8 configured_ac_name[1490];
+  bool requested_ac_mac_set;
+  vl_api_mac_address_t requested_ac_mac;
+  u16 requested_ac_name_len;
+  u8 requested_ac_name[1490];
+  vl_api_mac_address_t peer_mac;
+  u16 ac_name_len;
+  u8 ac_name[1490];
+  u16 session_id;
+  u16 local_mru;
+  u16 peer_mru;
+  bool lcp_opened;
+  bool auth_complete;
+  bool ip4_up;
+  bool ip6_up;
+  vl_api_ip4_address_t local_ip4;
+  vl_api_ip4_address_t peer_ip4;
+  vl_api_ip6_address_t local_ip6;
+  u64 padi_tx;
+  u64 pado_rx;
+  u64 padr_tx;
+  u64 pads_rx;
+  u64 padt_tx;
+  u64 padt_rx;
+  u64 ppp_tx;
+  u64 ppp_rx;
 };
 
 /*

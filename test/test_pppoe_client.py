@@ -82,6 +82,63 @@ class TestPPPoEClient(VppTestCase):
             data = data[length:]
         raise AssertionError(f"missing discovery tag {wanted:#x}")
 
+    def test_client_binary_api(self):
+        """Binary API and CLI use the same configuration and runtime."""
+        self.create_pg_interfaces(range(2))
+        wan, other = self.pg_interfaces
+        wan.admin_down()
+        index = wan.sw_if_index
+        self.vapi.pppoe_client_config(
+            sw_if_index=index, is_add=True,
+            echo_interval=10, echo_failures=3,
+            username_len=9, username=b"test-user",
+            password_len=11, password=b"test-secret",
+            ac_name_len=7, ac_name=b"test-ac",
+        )
+        try:
+            details = self.vapi.pppoe_client_dump(sw_if_index=index)
+            self.assertEqual(len(details), 1)
+            row = details[0]
+            self.assertTrue(row.configured)
+            self.assertFalse(row.runtime)
+            self.assertEqual(row.network_sw_if_index, 0xffffffff)
+            self.assertEqual(bytes(row.configured_ac_name)[:row.configured_ac_name_len],
+                             b"test-ac")
+            self.assertFalse(hasattr(row, "password"))
+            self.assertFalse(hasattr(row, "username"))
+            self.assertEqual(self.vapi.pppoe_client_dump(
+                sw_if_index=other.sw_if_index), [])
+            self.vapi.pppoe_client_discover(sw_if_index=index)
+            row = self.vapi.pppoe_client_dump(sw_if_index=index)[0]
+            self.assertTrue(row.runtime)
+            self.assertFalse(row.dial)
+            self.vapi.pppoe_client_discover(sw_if_index=index, stop=True)
+            self.vapi.pppoe_client_dial(
+                sw_if_index=index, ac_name_len=8, ac_name=b"override"
+            )
+            row = self.vapi.pppoe_client_dump(sw_if_index=index)[0]
+            self.assertTrue(row.dial)
+            self.assertEqual(bytes(row.requested_ac_name)[:row.requested_ac_name_len],
+                             b"override")
+            self.assertIn("requested-ac-name 'override'",
+                          self.vapi.cli("show pppoe client"))
+            self.vapi.cli(f"pppoe client disconnect interface {wan.name}")
+            self.assertFalse(self.vapi.pppoe_client_dump(sw_if_index=index)[0].runtime)
+            self.vapi.pppoe_client_dial(sw_if_index=index)
+            row = self.vapi.pppoe_client_dump(sw_if_index=index)[0]
+            self.assertEqual(bytes(row.requested_ac_name)[:row.requested_ac_name_len],
+                             b"test-ac")
+            self.vapi.pppoe_client_disconnect(sw_if_index=index)
+        finally:
+            rows = self.vapi.pppoe_client_dump(sw_if_index=index)
+            if rows and rows[0].runtime:
+                if rows[0].dial:
+                    self.vapi.pppoe_client_disconnect(sw_if_index=index)
+                else:
+                    self.vapi.pppoe_client_discover(sw_if_index=index, stop=True)
+            self.vapi.pppoe_client_config(sw_if_index=index, is_add=False)
+        self.assertEqual(self.vapi.pppoe_client_dump(sw_if_index=index), [])
+
     def test_client_configuration(self):
         """Configuration does not dial and is retained by disconnect."""
         self.create_pg_interfaces(range(1))
@@ -372,6 +429,14 @@ class TestPPPoEClient(VppTestCase):
             self.assertIn("ipv6cp Opened", state)
             self.assertIn("network-interface pppoe_client", state)
             self.assertIn("ip4 up ip6 up default-route no", state)
+            row = self.vapi.pppoe_client_dump(sw_if_index=wan.sw_if_index)[0]
+            self.assertEqual(row.session_id, 77)
+            self.assertTrue(row.lcp_opened and row.auth_complete)
+            self.assertTrue(row.ip4_up and row.ip6_up)
+            self.assertEqual(str(row.local_ip4), "192.0.2.2")
+            self.assertEqual(str(row.peer_ip4), "192.0.2.1")
+            self.assertNotEqual(row.network_sw_if_index, 0xffffffff)
+            self.assertGreaterEqual(row.pads_rx, 1)
             name = state.split("network-interface ", 1)[1].split()[0]
             addresses = self.vapi.cli("show interface address")
             self.assertIn(name, addresses)

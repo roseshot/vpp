@@ -137,3 +137,19 @@ including automatic retries; disconnect releases these counters. Use
 standard VPP interface counters for data traffic. CLI uses declarative
 argument types and calls the main-thread control interface declared in
 pppoe_client_control.h; binary API messages are not added yet.
+
+## Binary API
+
+The existing server messages are unchanged. The client uses separate
+`pppoe_client_config`, `pppoe_client_discover`, `pppoe_client_dial`,
+`pppoe_client_disconnect` and `pppoe_client_dump` messages. Mutation
+replies indicate whether the operation was accepted, not that asynchronous
+negotiation succeeded. Poll the dump for session and per-family forwarding
+state. The dump filter is the access interface, or all-ones for all
+interfaces. The dump includes runtime/configured AC selection, current
+session ID, MRUs, negotiated network addresses and control counters.
+No username or password is included in details. Config requests use
+length-delimited credential bytes and have API trace/replay disabled;
+this does not protect client-side logging, external transport, CLI
+history or PAP on the link. Use trusted local management transports.
+Configuration remains in-process and is not durable across VPP restarts.
