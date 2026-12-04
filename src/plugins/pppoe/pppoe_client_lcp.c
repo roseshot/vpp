@@ -75,10 +75,43 @@ pppoe_lcp_start (pppoe_lcp_t *lcp)
 }
 
 void
+pppoe_lcp_close (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
+                 void *ctx)
+{
+  if (pppoe_fsm_terminating (lcp->state) ||
+      pppoe_fsm_terminated (lcp->state) || lcp->state == PPPOE_LCP_DOWN)
+    return;
+  lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_CLOSE);
+  lcp->attempts = 0;
+  lcp->terminate_sent = 0;
+  lcp->terminate_id++;
+  lcp->deadline = now;
+  pppoe_lcp_tick (lcp, now, send, ctx);
+}
+
+void
 pppoe_lcp_tick (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
                  void *ctx)
 {
   u8 options[4];
+  if (pppoe_fsm_terminating (lcp->state))
+    {
+      if (lcp->deadline > now)
+        return;
+      if (lcp->state == PPPOE_FSM_STOPPING ||
+          lcp->attempts >= PPPOE_FSM_MAX_TERMINATE)
+        {
+          lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_TO_EXPIRED);
+          return;
+        }
+      if (lcp_send_packet (send, ctx, LCP_TERM_REQ, lcp->terminate_id, 0, 0))
+        lcp->terminate_sent = 1;
+      lcp->attempts++;
+      lcp->deadline = now + PPPOE_FSM_RESTART_TIME;
+      return;
+    }
+  if (pppoe_fsm_terminated (lcp->state))
+    return;
   if (lcp->state == PPPOE_LCP_OPENED)
     {
       if (!lcp->echo_interval)
@@ -208,6 +241,17 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
   if (plen < 4 || plen > len || plen > lcp->local_mru)
     return;
   u8 code = data[0], id = data[1];
+  if (pppoe_fsm_terminated (lcp->state))
+    return;
+  if (pppoe_fsm_terminating (lcp->state))
+    {
+      if (code == LCP_TERM_REQ)
+        lcp_send_packet (send, ctx, LCP_TERM_ACK, id, 0, 0);
+      else if (code == LCP_TERM_ACK && lcp->state == PPPOE_FSM_CLOSING &&
+               lcp->terminate_sent && id == lcp->terminate_id)
+        lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_RTA);
+      return;
+    }
   const u8 *options = data + 4;
   u16 n = plen - 4;
   u8 expected[4];
@@ -250,7 +294,12 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
       break;
     case LCP_TERM_REQ:
       lcp_send_packet (send, ctx, LCP_TERM_ACK, id, 0, 0);
-      lcp->state = PPPOE_LCP_FAILED;
+      lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_RTR);
+      if (lcp->state == PPPOE_FSM_STOPPING)
+        {
+          lcp->attempts = 0;
+          lcp->deadline = now + PPPOE_FSM_RESTART_TIME;
+        }
       break;
     case LCP_CODE_REJ:
       if (n && options[0] >= LCP_CONF_REQ && options[0] <= LCP_CODE_REJ)
@@ -281,6 +330,11 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
         }
       break;
     case LCP_TERM_ACK:
+      if (lcp->state == PPPOE_LCP_OPENED)
+        pppoe_lcp_start (lcp);
+      else
+        lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_RTA);
+      break;
     case LCP_DISCARD_REQ:
       break;
     default:
@@ -296,7 +350,8 @@ format_pppoe_lcp_state (u8 *s, va_list *args)
 {
   const pppoe_lcp_t *lcp = va_arg (*args, const pppoe_lcp_t *);
   const char *names[] = { "Down", "Req-Sent", "Ack-Rcvd", "Ack-Sent",
-                          "Opened", "Failed" };
+                          "Opened", "Failed", "Closing", "Stopping",
+                          "Closed", "Stopped" };
   return format (s, "%s local-mru %u peer-mru %u echo-missed %u",
                  names[lcp->state], lcp->local_mru, lcp->peer_mru,
                  lcp->echo_missed);

@@ -4,7 +4,7 @@
 
 #include <vppinfra/clib.h>
 
-/* RFC 1661 section 4.1, active negotiation portion.
+/* RFC 1661 section 4.1, negotiation and termination transitions.
  * The session owner handles lower-layer availability and final teardown.
  * Protocol handlers validate packets and perform the corresponding actions.
  */
@@ -16,6 +16,10 @@ typedef enum
   PPPOE_FSM_ACK_SENT,
   PPPOE_FSM_OPENED,
   PPPOE_FSM_FAILED,
+  PPPOE_FSM_CLOSING,
+  PPPOE_FSM_STOPPING,
+  PPPOE_FSM_CLOSED,
+  PPPOE_FSM_STOPPED,
 } pppoe_fsm_state_t;
 
 typedef enum
@@ -26,9 +30,13 @@ typedef enum
   PPPOE_FSM_RCN,
   PPPOE_FSM_TO_MORE,
   PPPOE_FSM_TO_EXPIRED,
+  PPPOE_FSM_CLOSE,
+  PPPOE_FSM_RTR,
+  PPPOE_FSM_RTA,
 } pppoe_fsm_event_t;
 
 #define PPPOE_FSM_MAX_CONFIGURE 10
+#define PPPOE_FSM_MAX_TERMINATE 2
 #define PPPOE_FSM_RESTART_TIME 3
 
 static_always_inline int
@@ -43,10 +51,34 @@ pppoe_fsm_peer_acked (pppoe_fsm_state_t state)
   return state == PPPOE_FSM_ACK_SENT || state == PPPOE_FSM_OPENED;
 }
 
+static_always_inline int
+pppoe_fsm_terminating (pppoe_fsm_state_t state)
+{
+  return state == PPPOE_FSM_CLOSING || state == PPPOE_FSM_STOPPING;
+}
+
+static_always_inline int
+pppoe_fsm_terminated (pppoe_fsm_state_t state)
+{
+  return state == PPPOE_FSM_CLOSED || state == PPPOE_FSM_STOPPED;
+}
+
 static_always_inline pppoe_fsm_state_t
 pppoe_fsm_event (pppoe_fsm_state_t state, pppoe_fsm_event_t event)
 {
-  if (state == PPPOE_FSM_DOWN || state == PPPOE_FSM_FAILED)
+  if (event == PPPOE_FSM_CLOSE && state != PPPOE_FSM_DOWN &&
+      !pppoe_fsm_terminating (state) && !pppoe_fsm_terminated (state))
+    return PPPOE_FSM_CLOSING;
+
+  if (pppoe_fsm_terminating (state))
+    {
+      if (event == PPPOE_FSM_TO_EXPIRED || event == PPPOE_FSM_RTA)
+        return state == PPPOE_FSM_CLOSING ? PPPOE_FSM_CLOSED :
+                                            PPPOE_FSM_STOPPED;
+      return state;
+    }
+  if (state == PPPOE_FSM_DOWN || state == PPPOE_FSM_FAILED ||
+      pppoe_fsm_terminated (state))
     return state;
 
   switch (event)
@@ -69,6 +101,16 @@ pppoe_fsm_event (pppoe_fsm_state_t state, pppoe_fsm_event_t event)
       return state == PPPOE_FSM_ACK_SENT ? state : PPPOE_FSM_REQ_SENT;
     case PPPOE_FSM_TO_EXPIRED:
       return PPPOE_FSM_FAILED;
+    case PPPOE_FSM_RTR:
+      if (state == PPPOE_FSM_OPENED)
+        return PPPOE_FSM_STOPPING;
+      return PPPOE_FSM_REQ_SENT;
+    case PPPOE_FSM_RTA:
+      if (state == PPPOE_FSM_ACK_RCVD)
+        return PPPOE_FSM_REQ_SENT;
+      return state;
+    case PPPOE_FSM_CLOSE:
+      return state;
     }
   return state;
 }

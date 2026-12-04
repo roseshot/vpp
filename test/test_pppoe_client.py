@@ -330,7 +330,19 @@ class TestPPPoEClient(VppTestCase):
         """Discovery, LCP and CHAP-MD5 (requires a VNET MD5 engine)"""
         self.native_discovery(0xC223)
 
-    def native_discovery(self, auth=0, probe=False):
+    def test_graceful_disconnect(self):
+        """Local close waits for matching Terminate-Ack, then releases session."""
+        self.native_discovery(termination="local")
+
+    def test_graceful_disconnect_timeout(self):
+        """Local close retries then releases session when the peer is silent."""
+        self.native_discovery(termination="timeout")
+
+    def test_peer_terminate(self):
+        """Peer close withdraws forwarding and acknowledges retransmissions."""
+        self.native_discovery(termination="peer")
+
+    def native_discovery(self, auth=0, probe=False, termination="padt"):
         self.create_pg_interfaces(range(2))
         wan, lan = self.pg_interfaces
         wan.admin_up()
@@ -622,7 +634,51 @@ class TestPPPoEClient(VppTestCase):
                 Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8863)
                 / PPPoED(code=0xA7, sessionid=77)
             )
-            self.pg_send(wan, [padt])
+            if termination in ("local", "timeout"):
+                self.pg_enable_capture(self.pg_interfaces)
+                self.vapi.pppoe_client_disconnect(sw_if_index=wan.sw_if_index)
+                request = wan.get_capture(1, timeout=2)[0]
+                term = bytes(request[PPPoE].payload)
+                self.assertEqual(term[:3], b"\xc0\x21\x05")
+                self.assertEqual(term[4:6], b"\x00\x04")
+                closing = self.vapi.pppoe_client_dump(sw_if_index=wan.sw_if_index)[0]
+                self.assertTrue(closing.runtime)
+                self.assertFalse(closing.ip4_up or closing.ip6_up)
+                if termination == "local":
+                    self.send_and_assert_no_replies(
+                        wan, [control(6, (term[3] + 1) & 0xff)], timeout=0.2
+                    )
+                    self.assertTrue(self.vapi.pppoe_client_dump(
+                        sw_if_index=wan.sw_if_index)[0].runtime)
+                    end = self.send_and_expect(wan, [control(6, term[3])], wan)[0]
+                else:
+                    self.pg_enable_capture(self.pg_interfaces)
+                    retry = wan.get_capture(1, timeout=5)[0]
+                    self.assertEqual(bytes(retry[PPPoE].payload), term)
+                    self.pg_enable_capture(self.pg_interfaces)
+                    end = wan.get_capture(1, timeout=5)[0]
+                self.assertEqual(end[PPPoED].code, 0xA7)
+                self.assertEqual(end[PPPoED].sessionid, 77)
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    if not self.vapi.pppoe_client_dump(
+                        sw_if_index=wan.sw_if_index)[0].runtime:
+                        break
+                    time.sleep(0.05)
+                self.assertFalse(self.vapi.pppoe_client_dump(
+                    sw_if_index=wan.sw_if_index)[0].runtime)
+            elif termination == "peer":
+                for ident in (119, 120):
+                    reply = self.send_and_expect(wan, [control(5, ident)], wan)[0]
+                    self.assertEqual(bytes(reply[PPPoE].payload)[:6],
+                                     struct.pack("!HBBH", 0xC021, 6, ident, 4))
+                    row = self.vapi.pppoe_client_dump(sw_if_index=wan.sw_if_index)[0]
+                    self.assertFalse(row.ip4_up or row.ip6_up)
+                self.pg_enable_capture(self.pg_interfaces)
+                end = wan.get_capture(1, timeout=5)[0]
+                self.assertEqual(end[PPPoED].code, 0xA7)
+            else:
+                self.pg_send(wan, [padt])
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
                 state = self.vapi.cli("show pppoe client")
@@ -635,7 +691,10 @@ class TestPPPoEClient(VppTestCase):
         finally:
             state = self.vapi.cli("show pppoe client")
             if wan.name in state and "state Configured" not in state:
-                self.vapi.cli(f"pppoe client disconnect interface {wan.name}")
+                wan.admin_down()
+                rows = self.vapi.pppoe_client_dump(sw_if_index=wan.sw_if_index)
+                if rows and rows[0].runtime:
+                    self.vapi.cli(f"pppoe client disconnect interface {wan.name}")
             if wan.name in self.vapi.cli("show pppoe client discovery"):
                 self.vapi.cli(f"pppoe client discover interface {wan.name} stop")
             if "state Configured" in self.vapi.cli("show pppoe client"):

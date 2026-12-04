@@ -26,6 +26,8 @@ typedef struct
   pppoe_lcp_state_t state;
   u8 id;
   u8 code_reject_id;
+  u8 terminate_id;
+  u8 terminate_sent;
   u8 attempts;
   u8 request_sent;
   u8 auth_supported;
@@ -47,6 +49,8 @@ typedef struct
 typedef int (*pppoe_lcp_send_fn) (void *ctx, const u8 *data, u16 length);
 
 void pppoe_lcp_start (pppoe_lcp_t *lcp);
+void pppoe_lcp_close (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
+                      void *ctx);
 void pppoe_lcp_tick (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
                      void *ctx);
 void pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,

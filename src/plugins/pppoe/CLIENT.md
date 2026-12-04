@@ -83,11 +83,20 @@ Code-Reject identifier. Initial authentication and an in-service CHAP
 rechallenge are distinct: a pending rechallenge does not withdraw NCP
 state or forwarding; a failed or timed-out rechallenge tears down the link.
 
-Remaining work: the complete RFC 1661 administrative/lower-layer and
-termination event coverage, Max-Failure negotiation, per-family NCP
+LCP termination uses Closing/Stopping and Closed/Stopped transitions.
+The client withdraws network forwarding before local Terminate-Request,
+waits for the matching Terminate-Ack, and falls back after two requests
+at three-second intervals. Peer Terminate-Request is acknowledged; an
+opened session waits one Restart interval before completing termination.
+PADT ends the session immediately, without sending further PPP packets.
+Operator disconnect disables redial; failure or peer termination redials.
+
+Remaining work: complete RFC 1661 administrative/lower-layer event
+coverage, configurable Restart/Max-Terminate/Max-Configure/Max-Failure,
+per-family NCP
 lifecycle, additional options, lifecycle failure testing and interoperability
-tests. The shared FSM currently covers the active negotiation subset; link
-teardown is still owned by the discovery process. New protocol
+tests. The shared FSM covers active negotiation and LCP termination;
+final session teardown remains owned by the discovery process. New protocol
 code should be written from RFCs using VPP pools, vectors and timers, without
 vendoring pppd or adding a new OpenSSL dependency.
 
@@ -139,8 +148,11 @@ restarts on keepalive failure.
 Configuration is independent of the runtime PPP session. `set pppoe client`
 replaces the complete configuration for that access interface; omitted
 options return to defaults. It does not transmit packets. Disconnect stops
-redial and clears runtime state while retaining configuration. Delete
-configuration with `set pppoe client interface <if> del` after disconnect.
+redial and immediately withdraws forwarding, while retaining configuration.
+An established session closes asynchronously (normally on Terminate-Ack,
+otherwise after the bounded retry interval). Poll the client dump until
+runtime is false, or CLI shows Configured, before deleting configuration
+with `set pppoe client interface <if> del` or dialing again.
 An unconfigured dial uses defaults (no credentials). AC selectors on
 `dial` replace the configured selector for that runtime only and persist
 across automatic redial. `show pppoe client statistics` reports accepted

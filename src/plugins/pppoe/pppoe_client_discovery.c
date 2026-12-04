@@ -54,6 +54,7 @@ typedef struct
   u32 sw_if_index;
   discovery_state_t state;
   u8 dial;
+  u8 disconnect_requested;
   u8 local[6];
   u8 peer[6];
   u8 *ac_name;
@@ -189,6 +190,8 @@ discovery_select_offer (discovery_client_t *c, const discovery_offer_t *o)
   c->padr_tags = vec_dup (o->tags);
   clib_memcpy_fast (c->peer, o->mac, 6);
 }
+
+static void discovery_remove (discovery_client_t *c);
 
 static void
 discovery_restart (discovery_client_t *c)
@@ -354,6 +357,24 @@ discovery_protocol_reject (discovery_client_t *c, const u8 *payload,
   vec_add (packet, payload, n);
   discovery_lcp_send (c, packet, total);
   vec_free (packet);
+}
+
+/* Withdraw forwarding while retaining the session for LCP termination. */
+static void
+discovery_begin_close (discovery_client_t *c, f64 now)
+{
+  discovery_network_down (c);
+  pppoe_auth_reset (&c->auth);
+  pppoe_ncp_reset (&c->ipcp);
+  pppoe_ncp_reset (&c->ipv6cp);
+  pppoe_lcp_close (&c->lcp, now, discovery_lcp_send, c);
+}
+
+static int
+discovery_lcp_closing (const discovery_client_t *c)
+{
+  return pppoe_fsm_terminating (c->lcp.state) ||
+         pppoe_fsm_terminated (c->lcp.state);
 }
 
 static void
@@ -622,12 +643,12 @@ discovery_rx (vlib_main_t *vm, uword event)
                 discovery_protocol_reject (c, payload, len);
             }
           discovery_ncp_sync (c);
-          if (discovery_network_sync (c))
-            {
-              discovery_send (vm, c, DISC_PADT);
-              discovery_restart (c);
-              c->deadline = now + 3;
-            }
+          if (discovery_lcp_closing (c))
+            discovery_network_down (c);
+          else if (c->lcp.state == PPPOE_LCP_FAILED ||
+                   c->auth.state == PPPOE_AUTH_FAILED ||
+                   discovery_network_sync (c))
+            discovery_begin_close (c, now);
         }
       goto done;
     }
@@ -702,7 +723,11 @@ discovery_rx (vlib_main_t *vm, uword event)
            !clib_memcmp (eth->src_address, c->peer, 6))
     {
       c->padt_rx++;
-      discovery_restart (c);
+      /* No further PPP packets may use this session after PADT. */
+      if (c->disconnect_requested)
+        discovery_remove (c);
+      else
+        discovery_restart (c);
     }
 
 done:
@@ -766,12 +791,15 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
       vec_reset_length (events);
 
       f64 now = vlib_time_now (vm);
+      u32 *remove_indices = 0;
       pool_foreach (c, clients)
         {
           if (!vnet_sw_interface_is_api_valid (vnet_get_main (), c->sw_if_index) ||
               !vnet_sw_interface_is_up (vnet_get_main (), c->sw_if_index))
             {
-              if (c->state != DISC_WAIT_PADO || c->attempts)
+              if (c->disconnect_requested)
+                vec_add1 (remove_indices, c - clients);
+              else if (c->state != DISC_WAIT_PADO || c->attempts)
                 discovery_restart (c);
               continue;
             }
@@ -779,12 +807,33 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
             vnet_get_main (), c->sw_if_index);
           if (clib_memcmp (mac, c->local, 6))
             {
+              if (c->disconnect_requested)
+                {
+                  vec_add1 (remove_indices, c - clients);
+                  continue;
+                }
               clib_memcpy_fast (c->local, mac, 6);
               discovery_restart (c);
             }
           if (c->state == DISC_ESTABLISHED)
             {
               pppoe_lcp_tick (&c->lcp, now, discovery_lcp_send, c);
+              if (discovery_lcp_closing (c))
+                {
+                  discovery_network_down (c);
+                  if (pppoe_fsm_terminated (c->lcp.state))
+                    {
+                      discovery_send (vm, c, DISC_PADT);
+                      if (c->disconnect_requested)
+                        vec_add1 (remove_indices, c - clients);
+                      else
+                        {
+                          discovery_restart (c);
+                          c->deadline = now + PPPOE_FSM_RESTART_TIME;
+                        }
+                    }
+                  continue;
+                }
               discovery_auth_sync (c, now);
               pppoe_auth_tick (&c->auth, now, discovery_ppp_send, c);
               discovery_ncp_sync (c);
@@ -796,9 +845,7 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
                   (c->ipcp.state == PPPOE_NCP_FAILED &&
                    c->ipv6cp.state == PPPOE_NCP_FAILED))
                 {
-                  discovery_send (vm, c, DISC_PADT);
-                  discovery_restart (c);
-                  c->deadline = now + 3;
+                  discovery_begin_close (c, now);
                 }
               continue;
             }
@@ -822,6 +869,11 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
           c->deadline = now + (3U << c->attempts);
           c->attempts++;
         }
+      /* Do not mutate the client pool while walking it. */
+      u32 *index;
+      vec_foreach (index, remove_indices)
+        discovery_remove (pool_elt_at_index (clients, *index));
+      vec_free (remove_indices);
     }
   return 0;
 }
@@ -1072,9 +1124,16 @@ pppoe_client_disconnect (vlib_main_t *vm, u32 sw_if_index)
   if (!c || !c->dial)
     return clib_error_return_code (0, VNET_API_ERROR_NO_SUCH_ENTRY, 0,
                                    "no active dial");
-  if (c->state == DISC_ESTABLISHED)
-    discovery_send (vm, c, DISC_PADT);
-  discovery_remove (c);
+  if (c->state == DISC_ESTABLISHED &&
+      vnet_sw_interface_is_up (vnet_get_main (), c->sw_if_index))
+    {
+      c->disconnect_requested = 1;
+      discovery_begin_close (c, vlib_time_now (vm));
+      vlib_process_signal_event (vm, pppoe_client_discovery_process.index,
+                                 DISC_EVENT_KICK, 0);
+    }
+  else
+    discovery_remove (c);
   return 0;
 }
 

@@ -158,7 +158,10 @@ autoreply define pppoe_client_dial
   u8 ac_name[1490];
 };
 
-/** Stop the dial, including redial, retaining configuration. */
+/** Stop the dial, including redial, retaining configuration.
+ * An established session closes asynchronously. Poll the dump until runtime
+ * is false before deleting configuration or starting a new dial.
+ */
 autoreply define pppoe_client_disconnect
 {
   u32 client_index;
