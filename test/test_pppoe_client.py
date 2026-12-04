@@ -410,6 +410,15 @@ class TestPPPoEClient(VppTestCase):
                     / Raw(struct.pack("!BBH", code, ident, 4 + len(payload)) + payload)
                 )
 
+            # RUC during Req-Sent must not alter the outstanding Configure ID.
+            unknown_lcp = control(99, 98, b"unknown")
+            code_reject = self.send_and_expect(wan, [unknown_lcp], wan)[0]
+            rejected = bytes(code_reject[PPPoE].payload)
+            original = bytes(unknown_lcp[PPPoE].payload)[2:]
+            self.assertEqual(rejected[:3], b"\xc0\x21\x07")
+            self.assertEqual(struct.unpack("!H", rejected[4:6])[0], 4 + len(original))
+            self.assertEqual(rejected[6:6 + len(original)], original)
+
             # Incorrect identifier must not advance the local FSM.
             self.pg_send(wan, [control(2, (local_id + 1) & 0xff, options)])
             state = self.vapi.cli("show pppoe client")
@@ -483,6 +492,18 @@ class TestPPPoEClient(VppTestCase):
                     / PPP(proto=protocol)
                     / Raw(struct.pack("!BBH", code, ident, 4 + len(body)) + body)
                 )
+
+            # IPCP and IPv6CP share RUC handling, and each has its own
+            # Configure identifier. Subsequent negotiation uses the original ID.
+            for proto in (0x8021, 0x8057):
+                unknown_ncp = ncp_packet(proto, 99, 97, b"unknown")
+                code_reject = self.send_and_expect(wan, [unknown_ncp], wan)[0]
+                rejected = bytes(code_reject[PPPoE].payload)
+                original = bytes(unknown_ncp[PPPoE].payload)[2:]
+                self.assertEqual(rejected[:3], struct.pack("!HB", proto, 7))
+                self.assertEqual(struct.unpack("!H", rejected[4:6])[0],
+                                 4 + len(original))
+                self.assertEqual(rejected[6:6 + len(original)], original)
 
             ipcp = requests[0x8021]
             self.assertEqual(ipcp[2], 1)
