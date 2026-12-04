@@ -259,6 +259,22 @@ typedef struct
   u32 context;
 } client_api_walk_ctx_t;
 
+/* Keep generated wire enum names separate from internal control state. */
+static vl_api_pppoe_client_reason_t
+client_api_reason (pppoe_client_reason_t reason)
+{
+  switch (reason)
+    {
+#define _(n) case PPPOE_REASON_##n: return PPPOE_CLIENT_REASON_##n
+      _ (NONE); _ (OPERATOR); _ (PADT); _ (PEER_TERMINATE);
+      _ (ACCESS_DOWN); _ (ACCESS_CHANGED); _ (DISCOVERY_ERROR);
+      _ (DISCOVERY_TIMEOUT); _ (LCP_FAILURE); _ (AUTH_FAILURE);
+      _ (NCP_FAILURE); _ (NETWORK_FAILURE); _ (MTU_CHANGED);
+#undef _
+    }
+  return PPPOE_CLIENT_REASON_NONE;
+}
+
 static void
 client_api_details (const pppoe_client_status_t *s, void *arg)
 {
@@ -287,7 +303,7 @@ client_api_details (const pppoe_client_status_t *s, void *arg)
   _ (local_magic); _ (peer_magic); _ (last_error_tag); _ (discovery_errors);
   _ (closing);
 #undef _
-  rmp->last_reason = (vl_api_pppoe_client_reason_t) s->last_reason;
+  rmp->last_reason = client_api_reason (s->last_reason);
   rmp->restart_time = s->limits.restart_time;
   rmp->max_configure = s->limits.max_configure;
   rmp->max_terminate = s->limits.max_terminate;
@@ -418,7 +434,7 @@ pppoe_client_api_event (const pppoe_client_status_t *s)
     rmp->client_index = client_index;
     rmp->sequence = sequence;
     rmp->state = (vl_api_pppoe_client_state_t) s->state;
-    rmp->last_reason = (vl_api_pppoe_client_reason_t) s->last_reason;
+    rmp->last_reason = client_api_reason (s->last_reason);
 #define _(f) rmp->f = s->f
     _ (sw_if_index); _ (network_sw_if_index); _ (configured); _ (runtime);
     _ (dial); _ (closing); _ (session_id); _ (last_error_tag);

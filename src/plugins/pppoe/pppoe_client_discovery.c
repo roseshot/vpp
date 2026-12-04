@@ -424,17 +424,17 @@ static void
 discovery_begin_close (discovery_client_t *c, f64 now)
 {
   if (c->disconnect_requested)
-    c->last_reason = PPPOE_CLIENT_REASON_OPERATOR;
+    c->last_reason = PPPOE_REASON_OPERATOR;
   else if (c->lcp.state == PPPOE_LCP_FAILED)
-    c->last_reason = PPPOE_CLIENT_REASON_LCP_FAILURE;
+    c->last_reason = PPPOE_REASON_LCP_FAILURE;
   else if (c->auth.state == PPPOE_AUTH_FAILED)
-    c->last_reason = PPPOE_CLIENT_REASON_AUTH_FAILURE;
+    c->last_reason = PPPOE_REASON_AUTH_FAILURE;
   else if (c->ipcp.state == PPPOE_NCP_FAILED &&
            c->ipv6cp.state == PPPOE_NCP_FAILED)
-    c->last_reason = PPPOE_CLIENT_REASON_NCP_FAILURE;
-  else if (c->last_reason != PPPOE_CLIENT_REASON_MTU_CHANGED &&
+    c->last_reason = PPPOE_REASON_NCP_FAILURE;
+  else if (c->last_reason != PPPOE_REASON_MTU_CHANGED &&
            !pppoe_fsm_terminating (c->lcp.state))
-    c->last_reason = PPPOE_CLIENT_REASON_NETWORK_FAILURE;
+    c->last_reason = PPPOE_REASON_NETWORK_FAILURE;
   discovery_network_down (c);
   pppoe_auth_reset (&c->auth);
   pppoe_ncp_reset (&c->ipcp);
@@ -762,7 +762,7 @@ discovery_rx (vlib_main_t *vm, uword event)
           if (discovery_lcp_closing (c))
             {
               if (c->lcp.state == PPPOE_FSM_STOPPING && !c->disconnect_requested)
-                c->last_reason = PPPOE_CLIENT_REASON_PEER_TERMINATE;
+                c->last_reason = PPPOE_REASON_PEER_TERMINATE;
               discovery_network_down (c);
             }
           else if (c->lcp.state == PPPOE_LCP_FAILED ||
@@ -834,7 +834,7 @@ discovery_rx (vlib_main_t *vm, uword event)
         {
           c->discovery_errors++;
           c->last_error_tag = error_tag;
-          c->last_reason = PPPOE_CLIENT_REASON_DISCOVERY_ERROR;
+          c->last_reason = PPPOE_REASON_DISCOVERY_ERROR;
           discovery_restart (c);
           c->deadline = vlib_time_now (vm) + PPPOE_FSM_RESTART_TIME;
         }
@@ -844,7 +844,7 @@ discovery_rx (vlib_main_t *vm, uword event)
                                       eth->src_address)))
         {
           c->pads_rx++;
-          c->last_reason = PPPOE_CLIENT_REASON_NONE;
+          c->last_reason = PPPOE_REASON_NONE;
           c->session_id = sid;
           c->state = DISC_ESTABLISHED;
           vec_free (c->padr_tags);
@@ -858,7 +858,7 @@ discovery_rx (vlib_main_t *vm, uword event)
            !clib_memcmp (eth->src_address, c->peer, 6))
     {
       c->padt_rx++;
-      c->last_reason = PPPOE_CLIENT_REASON_PADT;
+      c->last_reason = PPPOE_REASON_PADT;
       /* No further PPP packets may use this session after PADT. */
       if (c->disconnect_requested)
         discovery_remove (c);
@@ -937,7 +937,7 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
                 vec_add1 (remove_indices, c - clients);
               else if (c->state != DISC_WAIT_PADO || c->attempts)
                 {
-                  c->last_reason = PPPOE_CLIENT_REASON_ACCESS_DOWN;
+                  c->last_reason = PPPOE_REASON_ACCESS_DOWN;
                   discovery_restart (c);
                 }
               continue;
@@ -952,7 +952,7 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
                   continue;
                 }
               clib_memcpy_fast (c->local, mac, 6);
-              c->last_reason = PPPOE_CLIENT_REASON_ACCESS_CHANGED;
+              c->last_reason = PPPOE_REASON_ACCESS_CHANGED;
               discovery_restart (c);
             }
           if (c->state == DISC_ESTABLISHED)
@@ -960,7 +960,7 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
               if (c->lcp.max_mru > discovery_access_payload (c) &&
                   !discovery_lcp_closing (c))
                 {
-                  c->last_reason = PPPOE_CLIENT_REASON_MTU_CHANGED;
+                  c->last_reason = PPPOE_REASON_MTU_CHANGED;
                   discovery_begin_close (c, now);
                 }
               pppoe_lcp_tick (&c->lcp, now, discovery_lcp_send, c);
@@ -1007,7 +1007,7 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
             continue;
           if (c->attempts >= 4)
             {
-              c->last_reason = PPPOE_CLIENT_REASON_DISCOVERY_TIMEOUT;
+              c->last_reason = PPPOE_REASON_DISCOVERY_TIMEOUT;
               if (!c->dial)
                 {
                   c->state = DISC_NO_OFFER;
@@ -1240,7 +1240,7 @@ client_start (vlib_main_t *vm, u32 sw_if_index, u8 dial,
   c->lcp.echo_interval = cfg->echo_interval;
   c->lcp.echo_failures = cfg->echo_failures;
   c->lcp.limits = c->ipcp.limits = c->ipv6cp.limits = cfg->limits;
-  c->last_reason = PPPOE_CLIENT_REASON_NONE;
+  c->last_reason = PPPOE_REASON_NONE;
   c->sw_if_index = sw_if_index;
   clib_memcpy_fast (c->local, hw->hw_address, 6);
   if (reuse_offer)
@@ -1275,7 +1275,7 @@ pppoe_client_discover (vlib_main_t *vm, u32 sw_if_index, u8 stop)
       if (!c || c->dial)
         return clib_error_return_code (0, VNET_API_ERROR_NO_SUCH_ENTRY, 0,
                                    "no active discovery probe");
-      c->last_reason = PPPOE_CLIENT_REASON_OPERATOR;
+      c->last_reason = PPPOE_REASON_OPERATOR;
       discovery_remove (c);
       return 0;
     }
@@ -1318,14 +1318,14 @@ pppoe_client_disconnect (vlib_main_t *vm, u32 sw_if_index)
       vnet_sw_interface_is_up (vnet_get_main (), c->sw_if_index))
     {
       c->disconnect_requested = 1;
-      c->last_reason = PPPOE_CLIENT_REASON_OPERATOR;
+      c->last_reason = PPPOE_REASON_OPERATOR;
       discovery_begin_close (c, vlib_time_now (vm));
       vlib_process_signal_event (vm, pppoe_client_discovery_process.index,
                                  DISC_EVENT_KICK, 0);
     }
   else
     {
-      c->last_reason = PPPOE_CLIENT_REASON_OPERATOR;
+      c->last_reason = PPPOE_REASON_OPERATOR;
       discovery_remove (c);
     }
   return 0;
