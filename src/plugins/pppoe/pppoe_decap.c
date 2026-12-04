@@ -45,7 +45,12 @@ pppoe_parse_input (vlib_main_t *vm, vlib_buffer_t *b,
     return 0;
   *eth = vlib_buffer_get_current (b);
   *type = clib_net_to_host_u16 ((*eth)->type);
-  if (*type == ETHERNET_TYPE_VLAN)
+  if (pppoe_client_discovery_enabled (vnet_buffer (b)->sw_if_index[VLIB_RX]))
+    {
+      if (!pppoe_client_parse_l2 (*eth, b->current_length, type, l2_len))
+        return 0;
+    }
+  else if (*type == ETHERNET_TYPE_VLAN)
     {
       ethernet_vlan_header_t *vlan = (void *) (*eth + 1);
       *l2_len += sizeof (*vlan);

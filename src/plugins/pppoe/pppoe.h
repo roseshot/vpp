@@ -35,6 +35,71 @@ typedef struct
 #define PPPOE_CLIENT_IP4 1
 #define PPPOE_CLIENT_IP6 2
 
+/* Use VNET's existing exact Ethernet subinterface classification. A
+ * wildcard/default subinterface cannot supply an unambiguous TX rewrite.
+ */
+static_always_inline u8
+pppoe_client_access_supported (const vnet_sw_interface_t *si)
+{
+  if (si->type == VNET_SW_INTERFACE_TYPE_HARDWARE)
+    return 1;
+  return si->type == VNET_SW_INTERFACE_TYPE_SUB &&
+         si->sub.eth.flags.exact_match &&
+         !si->sub.eth.flags.default_sub &&
+         !si->sub.eth.flags.outer_vlan_id_any &&
+         !si->sub.eth.flags.inner_vlan_id_any &&
+         (si->sub.eth.flags.one_tag || si->sub.eth.flags.two_tags);
+}
+
+static_always_inline u32
+pppoe_client_l2_len (const vnet_sw_interface_t *si)
+{
+  u32 len = sizeof (ethernet_header_t);
+  if (si->type == VNET_SW_INTERFACE_TYPE_SUB)
+    len += sizeof (ethernet_vlan_header_t) *
+           (si->sub.eth.flags.two_tags ? 2 : 1);
+  return len;
+}
+
+/* ethernet_build_rewrite supplies MAC addresses and native VLAN headers.
+ * Replace only the innermost EtherType with the PPPoE protocol type.
+ */
+static_always_inline u8 *
+pppoe_client_eth_rewrite (vnet_main_t *vnm, u32 sw_if_index,
+                          const u8 *peer, u16 type)
+{
+  u8 *rw = ethernet_build_rewrite (vnm, sw_if_index, VNET_LINK_IP4, peer);
+  if (rw)
+    {
+      u16 et = clib_host_to_net_u16 (type);
+      clib_memcpy_fast (rw + vec_len (rw) - sizeof (et), &et, sizeof (et));
+    }
+  return rw;
+}
+
+/* At most two tags, after Ethernet input selected the RX subinterface. */
+static_always_inline int
+pppoe_client_parse_l2 (const ethernet_header_t *eth, u32 length,
+                       u16 *type, u32 *l2_len)
+{
+  *l2_len = sizeof (*eth);
+  if (length < *l2_len)
+    return 0;
+  *type = clib_net_to_host_u16 (eth->type);
+  for (u32 i = 0; i < 2 &&
+       (*type == ETHERNET_TYPE_VLAN || *type == ETHERNET_TYPE_DOT1AD); i++)
+    {
+      const ethernet_vlan_header_t *vlan =
+        (const void *) ((const u8 *) eth + *l2_len);
+      *l2_len += sizeof (*vlan);
+      if (length < *l2_len)
+        return 0;
+      *type = clib_net_to_host_u16 (vlan->type);
+    }
+  return *type == ETHERNET_TYPE_PPPOE_DISCOVERY ||
+         *type == ETHERNET_TYPE_PPPOE_SESSION;
+}
+
 typedef struct
 {
   /* Required for pool_get_aligned  */

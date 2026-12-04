@@ -141,10 +141,10 @@ VLIB_NODE_FN (pppoe_cp_dispatch_node) (vlib_main_t * vm,
           if (pppoe_client_discovery_enabled (rx_sw_if_index0))
             {
               /* The native control plane validates peer, SID and protocol. */
-              next0 = (h0->type ==
-                         clib_host_to_net_u16 (ETHERNET_TYPE_PPPOE_DISCOVERY) ||
-                       h0->type ==
-                         clib_host_to_net_u16 (ETHERNET_TYPE_PPPOE_SESSION)) ?
+              u16 type;
+              u32 l2_len;
+              next0 = pppoe_client_parse_l2 (h0, b0->current_length, &type,
+                                             &l2_len) ?
                         PPPOE_CP_NEXT_CLIENT_DISCOVERY : PPPOE_CP_NEXT_DROP;
               if (next0 == PPPOE_CP_NEXT_DROP)
                 error0 = PPPOE_ERROR_CONTROL_PLANE;

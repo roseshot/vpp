@@ -44,6 +44,13 @@ STATIC_ASSERT_SIZEOF (discovery_header_t, 6);
 
 typedef struct
 {
+  u8 mac[6];
+  u8 *name;
+  u8 *tags;
+} discovery_offer_t;
+
+typedef struct
+{
   u32 sw_if_index;
   discovery_state_t state;
   u8 dial;
@@ -58,6 +65,7 @@ typedef struct
   u8 attempts;
   f64 deadline;
   u8 *padr_tags;
+  discovery_offer_t *offers;
   pppoe_lcp_t lcp;
   pppoe_auth_t auth;
   pppoe_ncp_t ipcp;
@@ -91,6 +99,7 @@ enum
   DISC_MAX_PENDING = 128,
   DISC_MAX_PAYLOAD = 1494,
   DISC_OFFER_LIFETIME = 15,
+  DISC_MAX_OFFERS = 32,
 };
 
 static discovery_client_t *
@@ -159,6 +168,28 @@ discovery_network_down (discovery_client_t *c)
 }
 
 static void
+discovery_offers_free (discovery_client_t *c)
+{
+  discovery_offer_t *o;
+  vec_foreach (o, c->offers)
+    {
+      vec_free (o->name);
+      vec_free (o->tags);
+    }
+  vec_free (c->offers);
+}
+
+static void
+discovery_select_offer (discovery_client_t *c, const discovery_offer_t *o)
+{
+  vec_free (c->ac_name);
+  vec_free (c->padr_tags);
+  c->ac_name = vec_dup (o->name);
+  c->padr_tags = vec_dup (o->tags);
+  clib_memcpy_fast (c->peer, o->mac, 6);
+}
+
+static void
 discovery_restart (discovery_client_t *c)
 {
   discovery_network_down (c);
@@ -173,6 +204,7 @@ discovery_restart (discovery_client_t *c)
     }
   vec_free (c->padr_tags);
   vec_free (c->ac_name);
+  discovery_offers_free (c);
   c->state = DISC_WAIT_PADO;
   c->lcp.state = PPPOE_LCP_DOWN;
   pppoe_auth_reset (&c->auth);
@@ -192,7 +224,7 @@ discovery_send (vlib_main_t *vm, discovery_client_t *c, u8 code)
   u8 *tags = 0;
   u32 bi, length;
   u16 sid = code == DISC_PADT ? c->session_id : 0;
-  ethernet_header_t *eth;
+  u8 *rewrite = 0;
   discovery_header_t *ph;
   vlib_buffer_t *b;
   vlib_frame_t *f;
@@ -208,7 +240,12 @@ discovery_send (vlib_main_t *vm, discovery_client_t *c, u8 code)
     discovery_append_tag (&tags, TAG_HOST_UNIQ, &c->host_uniq,
                           sizeof (c->host_uniq));
 
-  length = sizeof (*eth) + sizeof (*ph) + vec_len (tags);
+  rewrite = pppoe_client_eth_rewrite (vnm, c->sw_if_index, c->peer,
+                                      ETHERNET_TYPE_PPPOE_DISCOVERY);
+  if (!rewrite)
+    goto done;
+  u32 l2_len = vec_len (rewrite);
+  length = l2_len + sizeof (*ph) + vec_len (tags);
   if (vec_len (tags) > DISC_MAX_PAYLOAD ||
       length > vlib_buffer_get_default_data_size (vm) ||
       vlib_buffer_alloc (vm, &bi, 1) != 1)
@@ -219,11 +256,9 @@ discovery_send (vlib_main_t *vm, discovery_client_t *c, u8 code)
   b->current_length = length;
   vnet_buffer (b)->sw_if_index[VLIB_RX] = 0;
   vnet_buffer (b)->sw_if_index[VLIB_TX] = c->sw_if_index;
-  eth = vlib_buffer_get_current (b);
-  clib_memcpy_fast (eth->src_address, c->local, 6);
-  clib_memcpy_fast (eth->dst_address, c->peer, 6);
-  eth->type = clib_host_to_net_u16 (ETHERNET_TYPE_PPPOE_DISCOVERY);
-  ph = (discovery_header_t *) (eth + 1);
+  u8 *data = vlib_buffer_get_current (b);
+  clib_memcpy_fast (data, rewrite, l2_len);
+  ph = (void *) (data + l2_len);
   ph->ver_type = PPPOE_VER_TYPE;
   ph->code = code;
   ph->session_id = clib_host_to_net_u16 (sid);
@@ -243,6 +278,7 @@ discovery_send (vlib_main_t *vm, discovery_client_t *c, u8 code)
     c->padt_tx++;
 
 done:
+  vec_free (rewrite);
   vec_free (tags);
 }
 
@@ -256,24 +292,32 @@ discovery_ppp_send (void *ctx, u16 protocol, const u8 *data, u16 len)
   vlib_main_t *vm = vlib_get_main ();
   vnet_main_t *vnm = vnet_get_main ();
   u32 bi;
-  u32 length = sizeof (ethernet_header_t) + sizeof (pppoe_header_t) + len;
   if (!vnet_sw_interface_is_api_valid (vnm, c->sw_if_index) ||
       !vnet_sw_interface_is_admin_up (vnm, c->sw_if_index) ||
-      len > c->lcp.peer_mru ||
-      length > vlib_buffer_get_default_data_size (vm) ||
-      vlib_buffer_alloc (vm, &bi, 1) != 1)
+      len > c->lcp.peer_mru)
     return 0;
+  u8 *rewrite = pppoe_client_eth_rewrite (vnm, c->sw_if_index, c->peer,
+                                          ETHERNET_TYPE_PPPOE_SESSION);
+  if (!rewrite)
+    return 0;
+  u32 l2_len = vec_len (rewrite);
+  u32 length = l2_len + sizeof (pppoe_header_t) + len;
+  if (length > vlib_buffer_get_default_data_size (vm) ||
+      vlib_buffer_alloc (vm, &bi, 1) != 1)
+    {
+      vec_free (rewrite);
+      return 0;
+    }
 
   vlib_buffer_t *b = vlib_get_buffer (vm, bi);
   b->current_data = 0;
   b->current_length = length;
   vnet_buffer (b)->sw_if_index[VLIB_RX] = 0;
   vnet_buffer (b)->sw_if_index[VLIB_TX] = c->sw_if_index;
-  ethernet_header_t *eth = vlib_buffer_get_current (b);
-  clib_memcpy_fast (eth->src_address, c->local, 6);
-  clib_memcpy_fast (eth->dst_address, c->peer, 6);
-  eth->type = clib_host_to_net_u16 (ETHERNET_TYPE_PPPOE_SESSION);
-  pppoe_header_t *ph = (void *) (eth + 1);
+  u8 *packet = vlib_buffer_get_current (b);
+  clib_memcpy_fast (packet, rewrite, l2_len);
+  vec_free (rewrite);
+  pppoe_header_t *ph = (void *) (packet + l2_len);
   ph->ver_type = PPPOE_VER_TYPE;
   ph->code = 0;
   ph->session_id = clib_host_to_net_u16 (c->session_id);
@@ -480,7 +524,8 @@ discovery_rx (vlib_main_t *vm, uword event)
     discovery_find (vnet_buffer (b)->sw_if_index[VLIB_RX]);
   ethernet_header_t *eth = vlib_buffer_get_current (b);
   discovery_header_t *ph;
-  u16 len, sid;
+  u16 len, sid, type;
+  u32 l2_len;
   u8 *tags = 0, *ac_name = 0;
 
   if (!c || generation !=
@@ -492,14 +537,17 @@ discovery_rx (vlib_main_t *vm, uword event)
       (eth->src_address[0] & 1))
     goto done;
 
-  ph = (discovery_header_t *) (eth + 1);
+  if (!pppoe_client_parse_l2 (eth, b->current_length, &type, &l2_len) ||
+      b->current_length < l2_len + sizeof (*ph))
+    goto done;
+  ph = (void *) ((u8 *) eth + l2_len);
   len = clib_net_to_host_u16 (ph->length);
   sid = clib_net_to_host_u16 (ph->session_id);
   if (ph->ver_type != PPPOE_VER_TYPE || len > DISC_MAX_PAYLOAD ||
-      len > b->current_length - sizeof (*eth) - sizeof (*ph))
+      len > b->current_length - l2_len - sizeof (*ph))
     goto done;
 
-  if (eth->type == clib_host_to_net_u16 (ETHERNET_TYPE_PPPOE_SESSION))
+  if (type == ETHERNET_TYPE_PPPOE_SESSION)
     {
       if (c->state == DISC_ESTABLISHED && !ph->code &&
           sid == c->session_id && len >= 2 &&
@@ -558,29 +606,55 @@ discovery_rx (vlib_main_t *vm, uword event)
         }
       goto done;
     }
-  if (eth->type != clib_host_to_net_u16 (ETHERNET_TYPE_PPPOE_DISCOVERY))
+  if (type != ETHERNET_TYPE_PPPOE_DISCOVERY)
     goto done;
 
-  if (c->state == DISC_WAIT_PADO && ph->code == DISC_PADO && !sid &&
+  if ((c->state == DISC_WAIT_PADO ||
+       (!c->dial && c->state == DISC_OFFER &&
+        c->deadline > vlib_time_now (vm))) &&
+      ph->code == DISC_PADO && !sid &&
       discovery_parse_tags (c, (u8 *) (ph + 1), len, 1, &tags, &ac_name) &&
       discovery_ac_matches (c->wanted_ac_name, c->wanted_ac_mac,
                             c->wanted_ac_mac_set, ac_name, eth->src_address))
     {
       c->pado_rx++;
-      clib_memcpy_fast (c->peer, eth->src_address, 6);
-      vec_free (c->padr_tags);
-      c->padr_tags = tags;
-      tags = 0;
-      vec_free (c->ac_name);
-      c->ac_name = ac_name;
-      ac_name = 0;
-      /* A probe records an offer, but cannot allocate a session. Only an
-       * explicit dial request may progress to PADR.
-       */
-      c->state = c->dial ? DISC_WAIT_PADS : DISC_OFFER;
-      c->attempts = 0;
-      c->deadline = c->dial ? 0 :
-        vlib_time_now (vm) + DISC_OFFER_LIFETIME;
+      if (!c->dial)
+        {
+          discovery_offer_t *o;
+          vec_foreach (o, c->offers)
+            if (!clib_memcmp (o->mac, eth->src_address, 6) &&
+                vec_len (o->name) == vec_len (ac_name) &&
+                (!vec_len (ac_name) ||
+                 !clib_memcmp (o->name, ac_name, vec_len (ac_name))))
+              goto done;
+          if (vec_len (c->offers) >= DISC_MAX_OFFERS)
+            goto done;
+          vec_add2 (c->offers, o, 1);
+          clib_memcpy_fast (o->mac, eth->src_address, 6);
+          o->name = ac_name;
+          o->tags = tags;
+          ac_name = tags = 0;
+          if (c->state == DISC_WAIT_PADO)
+            {
+              discovery_select_offer (c, o);
+              c->state = DISC_OFFER;
+              c->attempts = 0;
+              c->deadline = vlib_time_now (vm) + DISC_OFFER_LIFETIME;
+            }
+        }
+      else
+        {
+          clib_memcpy_fast (c->peer, eth->src_address, 6);
+          vec_free (c->padr_tags);
+          c->padr_tags = tags;
+          tags = 0;
+          vec_free (c->ac_name);
+          c->ac_name = ac_name;
+          ac_name = 0;
+          c->state = DISC_WAIT_PADS;
+          c->attempts = 0;
+          c->deadline = 0;
+        }
     }
   else if (c->state == DISC_WAIT_PADS && ph->code == DISC_PADS &&
            sid && sid != 0xffff &&
@@ -656,7 +730,10 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
   while (1)
     {
       discovery_client_t *c;
-      vlib_process_wait_for_event_or_clock (vm, 0.25);
+      if (pool_elts (clients))
+        vlib_process_wait_for_event_or_clock (vm, 0.25);
+      else
+        vlib_process_wait_for_event (vm);
       uword type = vlib_process_get_events (vm, &events);
       if (type == DISC_EVENT_RX)
         for (uword i = 0; i < vec_len (events); i++)
@@ -739,6 +816,7 @@ discovery_remove (discovery_client_t *c)
   vec_free (c->padr_tags);
   vec_free (c->ac_name);
   vec_free (c->wanted_ac_name);
+  discovery_offers_free (c);
   pppoe_auth_free (&c->auth);
   pool_put (clients, c);
 }
@@ -772,12 +850,11 @@ client_check_access (u32 sw_if_index)
     return clib_error_return_code (0, VNET_API_ERROR_INSTANCE_IN_USE, 0,
                                    "interface is the PPPoE control-plane port");
   vnet_hw_interface_t *hw = vnet_get_sup_hw_interface (vnm, sw_if_index);
-  if (vnet_get_sw_interface (vnm, sw_if_index)->type !=
-        VNET_SW_INTERFACE_TYPE_HARDWARE ||
+  if (!pppoe_client_access_supported (vnet_get_sw_interface (vnm, sw_if_index)) ||
       hw->hw_class_index != ethernet_hw_interface_class.index ||
       vec_len (hw->hw_address) != 6)
     return clib_error_return_code (0, VNET_API_ERROR_NON_ETHERNET, 0,
-                                   "untagged Ethernet interface required");
+                                   "Ethernet or exact VLAN subinterface required");
   return 0;
 }
 
@@ -869,12 +946,24 @@ client_start (vlib_main_t *vm, u32 sw_if_index, u8 dial,
 
   vnet_main_t *vnm = vnet_get_main ();
   vnet_hw_interface_t *hw = vnet_get_sup_hw_interface (vnm, sw_if_index);
-  u8 reuse_offer = dial && c && c->state == DISC_OFFER &&
-                   c->deadline > vlib_time_now (vm) &&
-                   vnet_sw_interface_is_up (vnm, sw_if_index) &&
-                   !clib_memcmp (c->local, hw->hw_address, 6) &&
-                   discovery_ac_matches (ac->name, ac->mac, ac->mac_set,
-                                         c->ac_name, c->peer);
+  u8 reuse_offer = 0;
+  if (dial && c && c->state == DISC_OFFER &&
+      c->deadline > vlib_time_now (vm) &&
+      vnet_sw_interface_is_up (vnm, sw_if_index) &&
+      !clib_memcmp (c->local, hw->hw_address, 6))
+    {
+      discovery_offer_t *o;
+      vec_foreach (o, c->offers)
+        if (discovery_ac_matches (ac->name, ac->mac, ac->mac_set,
+                                  o->name, o->mac))
+          {
+            discovery_select_offer (c, o);
+            reuse_offer = 1;
+            break;
+          }
+    }
+  if (c)
+    discovery_offers_free (c);
   if (!c)
     {
       pool_get_zero (clients, c);
@@ -992,13 +1081,17 @@ pppoe_client_show_discovery (vlib_main_t *vm, u32 sw_if_index)
       if (c->dial || !client_show_matches (sw_if_index, c->sw_if_index))
         continue;
       if (c->state == DISC_OFFER)
-        vlib_cli_output (vm, "%U state %s peer %U ac-name %U",
-                         format_vnet_sw_if_index_name, vnet_get_main (),
-                         c->sw_if_index,
-                         c->deadline > vlib_time_now (vm) ?
-                           "Offer" : "Offer-expired",
-                         format_ethernet_address, c->peer,
-                         format_discovery_ac_name, c->ac_name);
+        {
+          discovery_offer_t *o;
+          vec_foreach (o, c->offers)
+            vlib_cli_output (vm, "%U state %s peer %U ac-name %U",
+                             format_vnet_sw_if_index_name, vnet_get_main (),
+                             c->sw_if_index,
+                             c->deadline > vlib_time_now (vm) ?
+                               "Offer" : "Offer-expired",
+                             format_ethernet_address, o->mac,
+                             format_discovery_ac_name, o->name);
+        }
       else
         vlib_cli_output (vm, "%U state %s",
                          format_vnet_sw_if_index_name, vnet_get_main (),

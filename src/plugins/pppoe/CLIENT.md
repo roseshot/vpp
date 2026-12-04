@@ -22,7 +22,7 @@ session dumps deliberately exclude client sessions; use the CLI for now.
 Existing BNG control-plane dispatch remains unchanged.
 
 Native discovery and dialing have distinct control entry points on a dedicated
-untagged Ethernet access interface:
+Ethernet access interface (physical or exact VLAN subinterface):
 
 ```
 pppoe client discover interface <ethernet-if>
@@ -30,10 +30,9 @@ show pppoe client discovery [interface <ethernet-if>]
 pppoe client discover interface <ethernet-if> stop
 ```
 
-Discovery is a bounded PADI/PADO probe. It records the first valid offer
-and peer MAC, does not send PADR, and never starts PPP or installs routes.
+Discovery is a bounded PADI/PADO probe. It records distinct valid offers and peer MACs, does not send PADR, and never starts PPP or installs routes.
 The displayed offer is reusable for 15 seconds; after that it is marked
-expired. Multiple-AC selection is not implemented yet.
+expired. Up to 32 distinct AC MAC/name pairs are retained for the offer window.
 
 ```
 set pppoe client interface <ethernet-if> [username <user> password <secret>]
@@ -153,3 +152,22 @@ length-delimited credential bytes and have API trace/replay disabled;
 this does not protect client-side logging, external transport, CLI
 history or PAP on the link. Use trusted local management transports.
 Configuration remains in-process and is not durable across VPP restarts.
+
+## Tagged access and multiple offers
+
+Managed clients may use an existing exact-match dot1q or dot1ad
+subinterface with one or two VLAN tags. VPP performs RX classification
+and provides the TX Ethernet rewrite; the plugin changes the inner
+EtherType and appends PPPoE. Wildcard/default subinterfaces are not
+supported because a deterministic outgoing tag stack is required.
+The parent and subinterface must be administratively up. Existing
+server and manually provisioned client behavior is unchanged.
+
+Discover retains up to 32 distinct AC MAC/name pairs in arrival order
+until the 15-second offer window expires. Duplicate offers do not extend
+the window. The CLI lists all offers; dial reuses the first matching
+cached offer, or starts a new PADI when none match. Automatic selection
+uses the first valid offer. The existing client dump continues to show
+the first probe offer; a dedicated offer dump can expose the complete
+cache without changing that message. Idle clients do not wake the process
+when no runtime exists; active runtimes still poll link state.

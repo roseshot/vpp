@@ -117,6 +117,23 @@ pppoe_build_rewrite (vnet_main_t * vnm,
   session_id = pem->session_index_by_sw_if_index[sw_if_index];
   t = pool_elt_at_index (pem->sessions, session_id);
 
+  if (t->is_managed)
+    {
+      rw = pppoe_client_eth_rewrite (vnm, t->encap_if_index, t->client_mac,
+                                    ETHERNET_TYPE_PPPOE_SESSION);
+      ASSERT (rw);
+      uword l2_len = vec_len (rw);
+      vec_validate (rw, l2_len + sizeof (*pppoe) - 1);
+      pppoe = (void *) (rw + l2_len);
+      pppoe->ver_type = PPPOE_VER_TYPE;
+      pppoe->code = 0;
+      pppoe->session_id = clib_host_to_net_u16 (t->session_id);
+      pppoe->length = 0;
+      pppoe->ppp_proto = clib_host_to_net_u16 (
+        link_type == VNET_LINK_IP4 ? PPP_PROTOCOL_ip4 : PPP_PROTOCOL_ip6);
+      return rw;
+    }
+
   int len = sizeof (pppoe_header_t) + sizeof (ethernet_header_t);
   si = vnet_get_sw_interface (vnm, t->encap_if_index);
   if (si->type == VNET_SW_INTERFACE_TYPE_SUB)
@@ -211,13 +228,11 @@ pppoe_update_adj (vnet_main_t * vnm, u32 sw_if_index, adj_index_t ai)
   uword len = sizeof (ethernet_header_t);
 
   si = vnet_get_sw_interface (vnm, t->encap_if_index);
-  if (si->type == VNET_SW_INTERFACE_TYPE_SUB)
-    {
-      if (si->sub.eth.flags.one_tag == 1)
-	{
-	  len += sizeof (ethernet_vlan_header_t);
-	}
-    }
+  if (t->is_managed)
+    len = pppoe_client_l2_len (si);
+  else if (si->type == VNET_SW_INTERFACE_TYPE_SUB &&
+           si->sub.eth.flags.one_tag)
+    len += sizeof (ethernet_vlan_header_t);
 
   switch (adj->lookup_next_index)
     {
@@ -360,7 +375,8 @@ pppoe_add_del_session_locked (vnet_pppoe_add_del_session_args_t *a,
     }
 
   if (a->is_client && hi &&
-      (si->type != VNET_SW_INTERFACE_TYPE_HARDWARE ||
+      ((!a->is_managed && si->type != VNET_SW_INTERFACE_TYPE_HARDWARE) ||
+       (a->is_managed && !pppoe_client_access_supported (si)) ||
        hi->hw_class_index != ethernet_hw_interface_class.index ||
        vec_len (hi->hw_address) != 6 || !a->session_id ||
        a->session_id == 0xffff || (a->client_mac[0] & 1) ||

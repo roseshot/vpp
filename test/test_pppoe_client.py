@@ -10,6 +10,7 @@ from scapy.packet import Raw
 from scapy.layers.inet import IP, UDP
 
 from framework import VppTestCase
+from vpp_sub_interface import VppDot1QSubint, VppDot1ADSubint
 from asfframework import VppTestRunner
 from config import config
 
@@ -170,6 +171,87 @@ class TestPPPoEClient(VppTestCase):
                 self.vapi.cli(f"pppoe client disconnect interface {wan.name}")
             self.vapi.cli(cfg + " del")
         self.assertNotIn(wan.name, self.vapi.cli("show pppoe client"))
+
+    def test_vlan_discovery(self):
+        """PADI/PADO/PADR on exact dot1q and dot1ad subinterfaces."""
+        self.create_pg_interfaces(range(1))
+        wan = self.pg0
+        wan.admin_up()
+        for sub in (VppDot1QSubint(self, wan, 100),
+                    VppDot1ADSubint(self, wan, 200, 200, 300)):
+            sub.admin_up()
+            try:
+                self.pg_enable_capture(self.pg_interfaces)
+                self.vapi.pppoe_client_dial(sw_if_index=sub.sw_if_index)
+                padi = wan.get_capture(1, timeout=2)[0]
+                sub.remove_dot1_layer(padi)
+                self.assertEqual(padi[PPPoED].code, 0x09)
+                token = self.find_tag(padi, 0x0103)
+                offer = (
+                    Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8863)
+                    / PPPoED(code=0x07, sessionid=0)
+                    / Raw(self.tag(0x0101) + self.tag(0x0103, token)
+                          + self.tag(0x0102, b"vlan-ac"))
+                )
+                padr = self.send_and_expect(wan, [sub.add_dot1_layer(offer)], wan)[0]
+                sub.remove_dot1_layer(padr)
+                self.assertEqual(padr[PPPoED].code, 0x19)
+                row = self.vapi.pppoe_client_dump(sw_if_index=sub.sw_if_index)[0]
+                self.assertTrue(row.dial)
+                self.assertEqual(bytes(row.ac_name)[:row.ac_name_len], b"vlan-ac")
+                pads = (
+                    Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8863)
+                    / PPPoED(code=0x65, sessionid=77)
+                    / Raw(self.tag(0x0101) + self.tag(0x0103, token))
+                )
+                req = self.send_and_expect(wan, [sub.add_dot1_layer(pads)], wan)[0]
+                sub.remove_dot1_layer(req)
+                self.assertEqual(req[PPPoE].sessionid, 77)
+                self.assertEqual(bytes(req[PPPoE].payload)[:2], b"\xc0\x21")
+            finally:
+                if self.vapi.pppoe_client_dump(sw_if_index=sub.sw_if_index):
+                    self.vapi.pppoe_client_disconnect(sw_if_index=sub.sw_if_index)
+                sub.admin_down()
+                sub.remove_vpp_config()
+
+    def test_multiple_ac_offers(self):
+        """A probe records multiple ACs and dial reuses a matching non-first offer."""
+        self.create_pg_interfaces(range(1))
+        wan = self.pg0
+        wan.admin_up()
+        self.pg_enable_capture(self.pg_interfaces)
+        index = wan.sw_if_index
+        self.vapi.pppoe_client_discover(sw_if_index=index)
+        try:
+            token = self.find_tag(wan.get_capture(1, timeout=2)[0], 0x0103)
+            def offer(mac, name):
+                return (Ether(src=mac, dst=wan.local_mac, type=0x8863)
+                        / PPPoED(code=0x07, sessionid=0)
+                        / Raw(self.tag(0x0101) + self.tag(0x0103, token)
+                              + self.tag(0x0102, name)
+                              + self.tag(0x0104, name)))
+            mac2 = "02:00:00:00:00:fe"
+            first = offer(wan.remote_mac, b"first")
+            second = offer(mac2, b"second")
+            self.send_and_assert_no_replies(wan, [first, second, second], timeout=0.2)
+            state = self.vapi.cli("show pppoe client discovery")
+            self.assertIn("ac-name 'first'", state)
+            self.assertEqual(state.count("ac-name 'second'"), 1)
+            self.pg_enable_capture(self.pg_interfaces)
+            self.vapi.pppoe_client_dial(sw_if_index=index,
+                                       ac_name_len=6, ac_name=b"second")
+            padr = wan.get_capture(1, timeout=2)[0]
+            self.assertEqual(padr[PPPoED].code, 0x19)
+            self.assertEqual(padr[Ether].dst, mac2)
+            self.assertEqual(self.find_tag(padr, 0x0103), token)
+            self.assertEqual(self.find_tag(padr, 0x0104), b"second")
+        finally:
+            rows = self.vapi.pppoe_client_dump(sw_if_index=index)
+            if rows:
+                if rows[0].dial:
+                    self.vapi.pppoe_client_disconnect(sw_if_index=index)
+                else:
+                    self.vapi.pppoe_client_discover(sw_if_index=index, stop=True)
 
     def test_native_discovery(self):
         """Probe without allocating a session, then explicitly dial"""
