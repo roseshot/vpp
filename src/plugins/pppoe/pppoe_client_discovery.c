@@ -2,6 +2,7 @@
 /* Native RFC 2516 discovery; PPP negotiation is a separate state machine. */
 
 #include <pppoe/pppoe.h>
+#include <pppoe/pppoe_client_control.h>
 #include <pppoe/pppoe_client_lcp.h>
 #include <pppoe/pppoe_client_auth.h>
 #include <pppoe/pppoe_client_ncp.h>
@@ -61,12 +62,22 @@ typedef struct
   pppoe_ncp_t ipcp;
   pppoe_ncp_t ipv6cp;
   pppoe_client_network_t network;
+  u64 padi_tx, pado_rx, padr_tx, pads_rx, padt_tx, padt_rx;
+  u64 ppp_tx, ppp_rx;
 } discovery_client_t;
+
+typedef struct
+{
+  u32 sw_if_index;
+  pppoe_client_config_t cfg;
+} client_config_entry_t;
 
 /* Only thread 0 touches the pool and protocol state. Workers only consult
  * the interface map, published under the worker barrier, and hand off buffers.
  */
 static discovery_client_t *clients;
+static client_config_entry_t *configs;
+static uword *config_by_sw_if_index;
 static u64 next_host_uniq;
 static u32 next_generation;
 static u32 pending_packets;
@@ -88,6 +99,30 @@ discovery_find (u32 sw_if_index)
     return 0;
   return pool_elt_at_index (clients,
                            pppoe_main.discovery_by_sw_if_index[sw_if_index]);
+}
+
+static client_config_entry_t *
+config_find (u32 sw_if_index)
+{
+  uword *p = hash_get (config_by_sw_if_index, sw_if_index);
+  return p ? pool_elt_at_index (configs, p[0]) : 0;
+}
+
+static void
+config_free (pppoe_client_config_t *cfg)
+{
+  pppoe_auth_t auth = { .username = cfg->username, .secret = cfg->password };
+  pppoe_auth_free (&auth);
+  vec_free (cfg->ac.name);
+  clib_memset (cfg, 0, sizeof (*cfg));
+}
+
+static void
+config_remove (client_config_entry_t *entry)
+{
+  hash_unset (config_by_sw_if_index, entry->sw_if_index);
+  config_free (&entry->cfg);
+  pool_put (configs, entry);
 }
 
 static void
@@ -199,6 +234,12 @@ discovery_send (vlib_main_t *vm, discovery_client_t *c, u8 code)
   ((u32 *) vlib_frame_vector_args (f))[0] = bi;
   f->n_vectors = 1;
   vnet_put_frame_to_sw_interface (vnm, c->sw_if_index, f);
+  if (code == DISC_PADI)
+    c->padi_tx++;
+  else if (code == DISC_PADR)
+    c->padr_tx++;
+  else if (code == DISC_PADT)
+    c->padt_tx++;
 
 done:
   vec_free (tags);
@@ -242,6 +283,7 @@ discovery_ppp_send (void *ctx, u16 protocol, const u8 *data, u16 len)
   ((u32 *) vlib_frame_vector_args (f))[0] = bi;
   f->n_vectors = 1;
   vnet_put_frame_to_sw_interface (vnm, c->sw_if_index, f);
+  c->ppp_tx++;
   return 1;
 }
 
@@ -462,6 +504,7 @@ discovery_rx (vlib_main_t *vm, uword event)
           sid == c->session_id && len >= 2 &&
           !clib_memcmp (eth->src_address, c->peer, 6))
         {
+          c->ppp_rx++;
           const u8 *payload = (const u8 *) (ph + 1);
           u16 protocol = ((u16) payload[0] << 8) | payload[1];
           f64 now = vlib_time_now (vm);
@@ -522,6 +565,7 @@ discovery_rx (vlib_main_t *vm, uword event)
       discovery_ac_matches (c->wanted_ac_name, c->wanted_ac_mac,
                             c->wanted_ac_mac_set, ac_name, eth->src_address))
     {
+      c->pado_rx++;
       clib_memcpy_fast (c->peer, eth->src_address, 6);
       vec_free (c->padr_tags);
       c->padr_tags = tags;
@@ -546,6 +590,7 @@ discovery_rx (vlib_main_t *vm, uword event)
             discovery_ac_matches (c->ac_name, c->peer, 1, ac_name,
                                   eth->src_address)))
     {
+      c->pads_rx++;
       c->session_id = sid;
       c->state = DISC_ESTABLISHED;
       vec_free (c->padr_tags);
@@ -555,7 +600,10 @@ discovery_rx (vlib_main_t *vm, uword event)
   else if (c->state == DISC_ESTABLISHED && ph->code == DISC_PADT &&
            sid == c->session_id &&
            !clib_memcmp (eth->src_address, c->peer, 6))
-    discovery_restart (c);
+    {
+      c->padt_rx++;
+      discovery_restart (c);
+    }
 
 done:
   vec_free (tags);
@@ -697,159 +745,139 @@ discovery_remove (discovery_client_t *c)
 static clib_error_t *
 discovery_interface_add_del (vnet_main_t *vnm, u32 sw_if_index, u32 is_add)
 {
-  discovery_client_t *c;
-  if (!is_add && (c = discovery_find (sw_if_index)))
-    discovery_remove (c);
+  if (!is_add)
+    {
+      discovery_client_t *c = discovery_find (sw_if_index);
+      client_config_entry_t *entry = config_find (sw_if_index);
+      if (c)
+        discovery_remove (c);
+      if (entry)
+        config_remove (entry);
+    }
   return 0;
 }
 
 VNET_SW_INTERFACE_ADD_DEL_FUNCTION (discovery_interface_add_del);
 
+/* The following control functions run on thread 0, independent of CLI. */
 static clib_error_t *
-client_command (vlib_main_t *vm, unformat_input_t *input, u8 dial)
+client_check_access (u32 sw_if_index)
 {
   vnet_main_t *vnm = vnet_get_main ();
-  u32 sw_if_index = ~0;
-  int start;
-  discovery_client_t *c;
-  vnet_hw_interface_t *hw;
-  pppoe_session_t *session;
-
-  if (unformat (input, "start interface %U", unformat_vnet_sw_interface,
-                vnm, &sw_if_index))
-    start = 1;
-  else if (unformat (input, "stop interface %U", unformat_vnet_sw_interface,
-                     vnm, &sw_if_index))
-    start = 0;
-  else
-    return clib_error_return (0, "expected start/stop interface <if>");
-
   if (!vnet_sw_interface_is_api_valid (vnm, sw_if_index))
     return clib_error_return (0, "invalid interface");
-  c = discovery_find (sw_if_index);
-  if (!start)
-    {
-      if (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
-        return clib_error_return (0, "unexpected stop options");
-      if (!c || c->dial != dial)
-        return clib_error_return (0, "%s is not configured",
-                                  dial ? "dial" : "discovery");
-      if (c->state == DISC_ESTABLISHED)
-        discovery_send (vm, c, DISC_PADT);
-      discovery_remove (c);
-      return 0;
-    }
-
-  /* A dial can promote a probe on the same access interface. A probe
-   * must never interrupt an existing dial or take ownership from BNG.
-   */
-  if ((c && (!dial || c->dial)) || sw_if_index == pppoe_main.cp_if_index)
-    return clib_error_return (0, "interface already in use by PPPoE");
-  pool_foreach (session, pppoe_main.sessions)
-    {
-      if (session->encap_if_index == sw_if_index)
-        return clib_error_return (0, "interface has a provisioned PPPoE session");
-    }
-  hw = vnet_get_sup_hw_interface (vnm, sw_if_index);
+  if (sw_if_index == pppoe_main.cp_if_index)
+    return clib_error_return (0, "interface is the PPPoE control-plane port");
+  vnet_hw_interface_t *hw = vnet_get_sup_hw_interface (vnm, sw_if_index);
   if (vnet_get_sw_interface (vnm, sw_if_index)->type !=
         VNET_SW_INTERFACE_TYPE_HARDWARE ||
       hw->hw_class_index != ethernet_hw_interface_class.index ||
       vec_len (hw->hw_address) != 6)
     return clib_error_return (0, "untagged Ethernet interface required");
+  return 0;
+}
 
-  if (!dial && unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
-    return clib_error_return (0, "discovery does not accept dial options");
+static clib_error_t *
+client_check_ac (const pppoe_client_ac_t *ac)
+{
+  if (vec_len (ac->name) > DISC_MAX_PAYLOAD - 4 ||
+      (ac->mac_set &&
+       ((ac->mac[0] & 1) ||
+        !(ac->mac[0] | ac->mac[1] | ac->mac[2] |
+          ac->mac[3] | ac->mac[4] | ac->mac[5]))))
+    return clib_error_return (0, "invalid AC selector");
+  return 0;
+}
 
-  pppoe_auth_t auth = { 0 };
-  u8 *wanted_ac_name = 0;
-  u8 wanted_ac_mac[6] = { 0 };
-  u8 wanted_ac_mac_set = 0;
-  u8 default_route = 0;
-  u32 echo_interval = 10, echo_failures = 3;
-  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+clib_error_t *
+pppoe_client_configure (vlib_main_t *vm, u32 sw_if_index,
+                        const pppoe_client_config_t *cfg, u8 is_del)
+{
+  ASSERT (vlib_get_thread_index () == 0);
+  discovery_client_t *c = discovery_find (sw_if_index);
+  client_config_entry_t *entry = config_find (sw_if_index);
+  if (c && c->dial)
+    return clib_error_return (0, "disconnect before changing configuration");
+  if (is_del)
     {
-      if (!wanted_ac_name &&
-          unformat (input, "ac-name %v", &wanted_ac_name))
-        {
-          if (!vec_len (wanted_ac_name))
-            {
-              vec_free (wanted_ac_name);
-              pppoe_auth_free (&auth);
-              return clib_error_return (0, "empty AC name");
-            }
-          continue;
-        }
-      if (!wanted_ac_mac_set &&
-          unformat (input, "ac-mac %U", unformat_ethernet_address,
-                    wanted_ac_mac))
-        {
-          wanted_ac_mac_set = 1;
-          continue;
-        }
-      if (!auth.username && unformat (input, "username %v", &auth.username))
-        continue;
-      if (!auth.secret && unformat (input, "password %v", &auth.secret))
-        continue;
-      if (unformat (input, "echo-interval %u", &echo_interval) ||
-          unformat (input, "echo-failures %u", &echo_failures))
-        continue;
-      if (!default_route && unformat (input, "default-route"))
-        {
-          default_route = 1;
-          continue;
-        }
-      vec_free (wanted_ac_name);
-      pppoe_auth_free (&auth);
-      return clib_error_return (0, "invalid client options");
+      if (!entry)
+        return clib_error_return (0, "client is not configured");
+      config_remove (entry);
+      return 0;
     }
-  if (vec_len (wanted_ac_name) > DISC_MAX_PAYLOAD - 4 ||
-      (wanted_ac_mac_set &&
-       ((wanted_ac_mac[0] & 1) ||
-        !(wanted_ac_mac[0] | wanted_ac_mac[1] | wanted_ac_mac[2] |
-          wanted_ac_mac[3] | wanted_ac_mac[4] | wanted_ac_mac[5]))))
+  if (!cfg)
+    return clib_error_return (0, "missing client configuration");
+  clib_error_t *error = client_check_access (sw_if_index);
+  if (error)
+    return error;
+  error = client_check_ac (&cfg->ac);
+  if (error)
+    return error;
+  if (!!vec_len (cfg->username) != !!vec_len (cfg->password) ||
+      vec_len (cfg->username) > 255 || vec_len (cfg->password) > 255)
+    return clib_error_return (0, "expected username and password (1..255 bytes)");
+  if (!cfg->echo_failures || cfg->echo_failures > 255 ||
+      cfg->echo_interval > 3600)
+    return clib_error_return (0, "invalid echo interval or failure count");
+
+  pppoe_client_config_t copy = *cfg;
+  copy.username = vec_dup (cfg->username);
+  copy.password = vec_dup (cfg->password);
+  copy.ac.name = vec_dup (cfg->ac.name);
+  if (!entry)
     {
-      vec_free (wanted_ac_name);
-      pppoe_auth_free (&auth);
-      return clib_error_return (0, "invalid AC selector");
+      pool_get_zero (configs, entry);
+      entry->sw_if_index = sw_if_index;
+      hash_set (config_by_sw_if_index, sw_if_index, entry - configs);
     }
-  if (!echo_failures || echo_failures > 255 || echo_interval > 3600)
+  else
+    config_free (&entry->cfg);
+  entry->cfg = copy;
+  return 0;
+}
+
+static clib_error_t *
+client_start (vlib_main_t *vm, u32 sw_if_index, u8 dial,
+              const pppoe_client_config_t *cfg,
+              const pppoe_client_ac_t *ac)
+{
+  clib_error_t *error = client_check_access (sw_if_index);
+  if (error)
+    return error;
+
+  discovery_client_t *c = discovery_find (sw_if_index);
+  if (c && c->dial)
+    return clib_error_return (0, "dial already active");
+  pppoe_session_t *session;
+  pool_foreach (session, pppoe_main.sessions)
     {
-      vec_free (wanted_ac_name);
-      pppoe_auth_free (&auth);
-      return clib_error_return (0, "invalid echo interval or failure count");
-    }
-  if (!!vec_len (auth.username) != !!vec_len (auth.secret) ||
-      vec_len (auth.username) > 255 || vec_len (auth.secret) > 255)
-    {
-      vec_free (wanted_ac_name);
-      pppoe_auth_free (&auth);
-      return clib_error_return (0, "expected username and password (1..255 bytes)");
+      if (session->encap_if_index == sw_if_index)
+        return clib_error_return (0, "interface has a provisioned PPPoE session");
     }
 
-  /* Reuse only a recent offer from an unchanged access link. Otherwise
-   * a standalone dial runs its own discovery, with a new Host-Uniq.
-   */
-  u8 reuse_offer = c && c->state == DISC_OFFER &&
+  vnet_main_t *vnm = vnet_get_main ();
+  vnet_hw_interface_t *hw = vnet_get_sup_hw_interface (vnm, sw_if_index);
+  u8 reuse_offer = dial && c && c->state == DISC_OFFER &&
                    c->deadline > vlib_time_now (vm) &&
                    vnet_sw_interface_is_up (vnm, sw_if_index) &&
                    !clib_memcmp (c->local, hw->hw_address, 6) &&
-                   discovery_ac_matches (wanted_ac_name, wanted_ac_mac,
-                                         wanted_ac_mac_set, c->ac_name,
-                                         c->peer);
+                   discovery_ac_matches (ac->name, ac->mac, ac->mac_set,
+                                         c->ac_name, c->peer);
   if (!c)
     {
       pool_get_zero (clients, c);
       c->network.sw_if_index = ~0;
     }
   c->dial = dial;
-  c->wanted_ac_name = wanted_ac_name;
-  c->wanted_ac_mac_set = wanted_ac_mac_set;
-  clib_memcpy_fast (c->wanted_ac_mac, wanted_ac_mac, 6);
-  c->network.default_route = default_route;
-  c->auth = auth;
-  c->lcp.auth_supported = !!vec_len (auth.username);
-  c->lcp.echo_interval = echo_interval;
-  c->lcp.echo_failures = echo_failures;
+  c->wanted_ac_name = vec_dup (ac->name);
+  c->wanted_ac_mac_set = ac->mac_set;
+  clib_memcpy_fast (c->wanted_ac_mac, ac->mac, 6);
+  c->network.default_route = cfg->default_route;
+  c->auth.username = vec_dup (cfg->username);
+  c->auth.secret = vec_dup (cfg->password);
+  c->lcp.auth_supported = !!vec_len (cfg->username);
+  c->lcp.echo_interval = cfg->echo_interval;
+  c->lcp.echo_failures = cfg->echo_failures;
   c->sw_if_index = sw_if_index;
   clib_memcpy_fast (c->local, hw->hw_address, 6);
   if (reuse_offer)
@@ -860,6 +888,7 @@ client_command (vlib_main_t *vm, unformat_input_t *input, u8 dial)
     }
   else
     discovery_restart (c);
+
   vlib_worker_thread_barrier_sync (vm);
   vec_validate_init_empty (pppoe_main.discovery_by_sw_if_index, sw_if_index,
                            ~0);
@@ -873,44 +902,80 @@ client_command (vlib_main_t *vm, unformat_input_t *input, u8 dial)
   return 0;
 }
 
-static clib_error_t *
-discovery_command (vlib_main_t *vm, unformat_input_t *input,
-                   vlib_cli_command_t *cmd)
+clib_error_t *
+pppoe_client_discover (vlib_main_t *vm, u32 sw_if_index, u8 stop)
 {
-  return client_command (vm, input, 0);
+  ASSERT (vlib_get_thread_index () == 0);
+  discovery_client_t *c = discovery_find (sw_if_index);
+  if (stop)
+    {
+      if (!c || c->dial)
+        return clib_error_return (0, "no active discovery probe");
+      discovery_remove (c);
+      return 0;
+    }
+
+  pppoe_client_config_t defaults = PPPOE_CLIENT_CONFIG_DEFAULTS;
+  return client_start (vm, sw_if_index, 0, &defaults, &defaults.ac);
 }
 
-static clib_error_t *
-dial_command (vlib_main_t *vm, unformat_input_t *input,
-              vlib_cli_command_t *cmd)
+clib_error_t *
+pppoe_client_dial (vlib_main_t *vm, u32 sw_if_index,
+                   const pppoe_client_ac_t *ac)
 {
-  return client_command (vm, input, 1);
+  ASSERT (vlib_get_thread_index () == 0);
+  pppoe_client_config_t defaults = PPPOE_CLIENT_CONFIG_DEFAULTS;
+  client_config_entry_t *entry = config_find (sw_if_index);
+  const pppoe_client_config_t *cfg = entry ? &entry->cfg : &defaults;
+  if (!ac)
+    ac = &cfg->ac;
+  clib_error_t *error = client_check_ac (ac);
+  if (error)
+    return error;
+  return client_start (vm, sw_if_index, 1, cfg, ac);
 }
 
-VLIB_CLI_COMMAND (pppoe_client_discovery_command, static) = {
-  .path = "pppoe client discovery",
-  .short_help = "pppoe client discovery start|stop interface <if>",
-  .function = discovery_command,
-};
+clib_error_t *
+pppoe_client_disconnect (vlib_main_t *vm, u32 sw_if_index)
+{
+  ASSERT (vlib_get_thread_index () == 0);
+  discovery_client_t *c = discovery_find (sw_if_index);
+  if (!c || !c->dial)
+    return clib_error_return (0, "no active dial");
+  if (c->state == DISC_ESTABLISHED)
+    discovery_send (vm, c, DISC_PADT);
+  discovery_remove (c);
+  return 0;
+}
 
-VLIB_CLI_COMMAND (pppoe_client_dial_command, static) = {
-  .path = "pppoe client dial",
-  .short_help = "pppoe client dial start|stop interface <if> "
-                "[ac-name <name>] [ac-mac <mac>] "
-                "[username <user> password <secret>] [default-route] "
-                "[echo-interval <seconds>] [echo-failures <count>]",
-  .function = dial_command,
-};
+static int
+client_show_matches (u32 wanted, u32 actual)
+{
+  return wanted == ~0 || wanted == actual;
+}
 
-static clib_error_t *
-show_discovery (vlib_main_t *vm, unformat_input_t *input,
-                vlib_cli_command_t *cmd)
+static void
+client_show_config (vlib_main_t *vm, const pppoe_client_config_t *cfg)
+{
+  vlib_cli_output (vm, "  config authentication %s default-route %s echo-interval %u echo-failures %u",
+                   vec_len (cfg->username) ? "configured" : "none",
+                   cfg->default_route ? "yes" : "no",
+                   cfg->echo_interval, cfg->echo_failures);
+  vlib_cli_output (vm, "  configured-ac-name %U",
+                   format_discovery_ac_name, cfg->ac.name);
+  if (cfg->ac.mac_set)
+    vlib_cli_output (vm, "  configured-ac-mac %U",
+                     format_ethernet_address, cfg->ac.mac);
+}
+
+void
+pppoe_client_show_discovery (vlib_main_t *vm, u32 sw_if_index)
 {
   discovery_client_t *c;
   const char *states[] = { "PADI", "PADR", "PADS", "Offer", "No-offer" };
   pool_foreach (c, clients)
     {
-      if (c->dial)
+      if (c->dial || !client_show_matches (sw_if_index, c->sw_if_index))
         continue;
       if (c->state == DISC_OFFER)
         vlib_cli_output (vm, "%U state %s peer %U ac-name %U",
@@ -925,27 +990,26 @@ show_discovery (vlib_main_t *vm, unformat_input_t *input,
                          format_vnet_sw_if_index_name, vnet_get_main (),
                          c->sw_if_index, states[c->state]);
     }
-  return 0;
 }
 
-static clib_error_t *
-show_dial (vlib_main_t *vm, unformat_input_t *input,
-           vlib_cli_command_t *cmd)
+void
+pppoe_client_show (vlib_main_t *vm, u32 sw_if_index, u8 verbose)
 {
   discovery_client_t *c;
+  client_config_entry_t *entry;
   const char *states[] = { "PADI", "PADR", "PADS", "Offer", "No-offer" };
   pool_foreach (c, clients)
     {
-      if (!c->dial)
+      if (!c->dial || !client_show_matches (sw_if_index, c->sw_if_index))
         continue;
       vlib_cli_output (vm, "%U state %s peer %U session-id %u lcp %U auth %U ipcp %U ipv6cp %U",
-                     format_vnet_sw_if_index_name, vnet_get_main (),
-                     c->sw_if_index, states[c->state],
-                     format_ethernet_address, c->peer, c->session_id,
-                     format_pppoe_lcp_state, &c->lcp,
-                     format_pppoe_auth_state, &c->auth,
-                     format_pppoe_ncp_state, &c->ipcp,
-                     format_pppoe_ncp_state, &c->ipv6cp);
+                       format_vnet_sw_if_index_name, vnet_get_main (),
+                       c->sw_if_index, states[c->state],
+                       format_ethernet_address, c->peer, c->session_id,
+                       format_pppoe_lcp_state, &c->lcp,
+                       format_pppoe_auth_state, &c->auth,
+                       format_pppoe_ncp_state, &c->ipcp,
+                       format_pppoe_ncp_state, &c->ipv6cp);
       vlib_cli_output (vm, "  ac-name %U selection %s",
                        format_discovery_ac_name, c->ac_name,
                        c->wanted_ac_name || c->wanted_ac_mac_set ?
@@ -963,18 +1027,36 @@ show_dial (vlib_main_t *vm, unformat_input_t *input,
                          c->network.protocols & PPPOE_CLIENT_IP4 ? "up" : "down",
                          c->network.protocols & PPPOE_CLIENT_IP6 ? "up" : "down",
                          c->network.default_route ? "yes" : "no");
+      if (verbose && (entry = config_find (c->sw_if_index)))
+        client_show_config (vm, &entry->cfg);
     }
-  return 0;
+  pool_foreach (entry, configs)
+    {
+      if (!client_show_matches (sw_if_index, entry->sw_if_index))
+        continue;
+      c = discovery_find (entry->sw_if_index);
+      if (c && c->dial)
+        continue;
+      vlib_cli_output (vm, "%U state Configured",
+                       format_vnet_sw_if_index_name, vnet_get_main (),
+                       entry->sw_if_index);
+      if (verbose)
+        client_show_config (vm, &entry->cfg);
+    }
 }
 
-VLIB_CLI_COMMAND (show_pppoe_client_discovery, static) = {
-  .path = "show pppoe client discovery",
-  .short_help = "show pppoe client discovery",
-  .function = show_discovery,
-};
-
-VLIB_CLI_COMMAND (show_pppoe_client_dial, static) = {
-  .path = "show pppoe client dial",
-  .short_help = "show pppoe client dial",
-  .function = show_dial,
-};
+void
+pppoe_client_show_statistics (vlib_main_t *vm, u32 sw_if_index)
+{
+  discovery_client_t *c;
+  pool_foreach (c, clients)
+    {
+      if (!client_show_matches (sw_if_index, c->sw_if_index))
+        continue;
+      vlib_cli_output (vm, "%U %s padi-tx %llu pado-rx %llu padr-tx %llu pads-rx %llu padt-tx %llu padt-rx %llu ppp-tx %llu ppp-rx %llu",
+                       format_vnet_sw_if_index_name, vnet_get_main (),
+                       c->sw_if_index, c->dial ? "dial" : "discovery",
+                       c->padi_tx, c->pado_rx, c->padr_tx, c->pads_rx,
+                       c->padt_tx, c->padt_rx, c->ppp_tx, c->ppp_rx);
+    }
+}

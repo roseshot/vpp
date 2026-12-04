@@ -25,9 +25,9 @@ Native discovery and dialing have distinct control entry points on a dedicated
 untagged Ethernet access interface:
 
 ```
-pppoe client discovery start interface <ethernet-if>
-show pppoe client discovery
-pppoe client discovery stop interface <ethernet-if>
+pppoe client discover interface <ethernet-if>
+show pppoe client discovery [interface <ethernet-if>]
+pppoe client discover interface <ethernet-if> stop
 ```
 
 Discovery is a bounded PADI/PADO probe. It records the first valid offer
@@ -36,9 +36,11 @@ The displayed offer is reusable for 15 seconds; after that it is marked
 expired. Multiple-AC selection is not implemented yet.
 
 ```
-pppoe client dial start interface <ethernet-if>
-show pppoe client dial
-pppoe client dial stop interface <ethernet-if>
+set pppoe client interface <ethernet-if> [username <user> password <secret>]
+pppoe client dial interface <ethernet-if>
+show pppoe client [interface <ethernet-if>] [verbose]
+pppoe client disconnect interface <ethernet-if>
+set pppoe client interface <ethernet-if> del
 ```
 
 Dial promotes a fresh probe offer on the same interface, or sends a fresh
@@ -50,9 +52,9 @@ the same interface; discovery stop cannot stop an active dial.
 AC selection is optional:
 
 ```
-pppoe client dial start interface <ethernet-if> ac-name <name>
-pppoe client dial start interface <ethernet-if> ac-mac <mac>
-pppoe client dial start interface <ethernet-if> ac-name <name> ac-mac <mac>
+pppoe client dial interface <ethernet-if> ac-name <name>
+pppoe client dial interface <ethernet-if> ac-mac <mac>
+pppoe client dial interface <ethernet-if> ac-name <name> ac-mac <mac>
 ```
 
 With no selector, the first valid PADO is selected automatically. AC-Name
@@ -85,7 +87,8 @@ Chained-buffer padding handling and performance still require testing.
 For lab authentication only:
 
 ```
-pppoe client dial start interface <ethernet-if> username <user> password <secret>
+set pppoe client interface <ethernet-if> username <user> password <secret>
+pppoe client dial interface <ethernet-if>
 ```
 
 The username/password are not included in show output. CLI input may be
@@ -116,7 +119,21 @@ unless explicitly requested.
 
 LCP keepalive defaults to a 10-second Echo-Request interval and three missed
 replies. Configure `echo-interval <seconds>` and `echo-failures <count>`
-on start; interval 0 disables active probing. Only matching Echo-Replies
+in client configuration; interval 0 disables active probing. Only matching Echo-Replies
 with the negotiated peer Magic-Number clear the failure count. A rejected
 IPCP or IPv6CP protocol is marked failed independently. An opened link
 restarts on keepalive failure.
+
+Configuration is independent of the runtime PPP session. `set pppoe client`
+replaces the complete configuration for that access interface; omitted
+options return to defaults. It does not transmit packets. Disconnect stops
+redial and clears runtime state while retaining configuration. Delete
+configuration with `set pppoe client interface <if> del` after disconnect.
+An unconfigured dial uses defaults (no credentials). AC selectors on
+`dial` replace the configured selector for that runtime only and persist
+across automatic redial. `show pppoe client statistics` reports accepted
+discovery packets and submitted control packets for the current runtime,
+including automatic retries; disconnect releases these counters. Use
+standard VPP interface counters for data traffic. CLI uses declarative
+argument types and calls the main-thread control interface declared in
+pppoe_client_control.h; binary API messages are not added yet.

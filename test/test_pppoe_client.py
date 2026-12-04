@@ -82,6 +82,38 @@ class TestPPPoEClient(VppTestCase):
             data = data[length:]
         raise AssertionError(f"missing discovery tag {wanted:#x}")
 
+    def test_client_configuration(self):
+        """Configuration does not dial and is retained by disconnect."""
+        self.create_pg_interfaces(range(1))
+        wan = self.pg0
+        # Keep the access interface down; no packets should be emitted.
+        wan.admin_down()
+        cfg = f"set pppoe client interface {wan.name}"
+        self.vapi.cli(cfg + " username test-user password test-secret ac-name test-ac")
+        try:
+            show = f"show pppoe client interface {wan.name} verbose"
+            state = self.vapi.cli(show)
+            self.assertIn("state Configured", state)
+            self.assertIn("configured-ac-name 'test-ac'", state)
+            self.assertNotIn("test-secret", state)
+            self.assertNotIn(wan.name, self.vapi.cli("show pppoe client discovery"))
+            self.assertNotIn(wan.name, self.vapi.cli("show pppoe client statistics"))
+            self.vapi.cli(f"pppoe client dial interface {wan.name} ac-name override")
+            state = self.vapi.cli(show)
+            self.assertIn("requested-ac-name 'override'", state)
+            self.assertIn("configured-ac-name 'test-ac'", state)
+            self.vapi.cli(f"pppoe client disconnect interface {wan.name}")
+            self.assertIn("state Configured", self.vapi.cli(show))
+            self.vapi.cli(f"pppoe client dial interface {wan.name}")
+            self.assertIn("requested-ac-name 'test-ac'", self.vapi.cli(show))
+            self.vapi.cli(f"pppoe client disconnect interface {wan.name}")
+        finally:
+            state = self.vapi.cli(f"show pppoe client interface {wan.name}")
+            if wan.name in state and "state Configured" not in state:
+                self.vapi.cli(f"pppoe client disconnect interface {wan.name}")
+            self.vapi.cli(cfg + " del")
+        self.assertNotIn(wan.name, self.vapi.cli("show pppoe client"))
+
     def test_native_discovery(self):
         """Probe without allocating a session, then explicitly dial"""
         self.native_discovery(probe=True)
@@ -92,9 +124,9 @@ class TestPPPoEClient(VppTestCase):
         wan = self.pg0
         wan.admin_up()
         self.pg_enable_capture(self.pg_interfaces)
-        probe = f"pppoe client discovery start interface {wan.name}"
+        probe = f"pppoe client discover interface {wan.name}"
         dial = (
-            f"pppoe client dial start interface {wan.name} "
+            f"pppoe client dial interface {wan.name} "
             f"ac-name target-ac ac-mac {wan.remote_mac}"
         )
         self.vapi.cli(probe)
@@ -132,14 +164,16 @@ class TestPPPoEClient(VppTestCase):
             self.assertEqual(padr[PPPoED].code, 0x19)
             self.assertEqual(padr[Ether].dst.lower(), wan.remote_mac.lower())
             self.assertEqual(self.find_tag(padr, 0x0104), b"cookie-target-ac")
-            state = self.vapi.cli("show pppoe client dial")
+            state = self.vapi.cli("show pppoe client")
             self.assertIn("ac-name 'target-ac' selection explicit", state)
             self.assertIn("requested-ac-name 'target-ac'", state)
+            stats = self.vapi.cli(f"show pppoe client statistics interface {wan.name}")
+            self.assertIn("padr-tx 1", stats)
         finally:
-            if wan.name in self.vapi.cli("show pppoe client dial"):
-                self.vapi.cli(f"pppoe client dial stop interface {wan.name}")
+            if wan.name in self.vapi.cli("show pppoe client"):
+                self.vapi.cli(f"pppoe client disconnect interface {wan.name}")
             elif wan.name in self.vapi.cli("show pppoe client discovery"):
-                self.vapi.cli(f"pppoe client discovery stop interface {wan.name}")
+                self.vapi.cli(f"pppoe client discover interface {wan.name} stop")
 
     def test_native_pap(self):
         """Discovery, LCP and PAP authentication"""
@@ -157,12 +191,14 @@ class TestPPPoEClient(VppTestCase):
         lan.config_ip4()
         lan.resolve_arp()
         self.pg_enable_capture(self.pg_interfaces)
-        start = f"pppoe client dial start interface {wan.name} echo-interval 0"
+        start = f"pppoe client dial interface {wan.name}"
+        config_cmd = f"set pppoe client interface {wan.name} echo-interval 0"
         if auth:
-            start += " username test-user password test-secret"
+            config_cmd += " username test-user password test-secret"
         if probe:
-            self.vapi.cli(f"pppoe client discovery start interface {wan.name}")
+            self.vapi.cli(f"pppoe client discover interface {wan.name}")
         else:
+            self.vapi.cli(config_cmd)
             self.vapi.cli(start)
         try:
             padi = wan.get_capture(1, timeout=2)[0]
@@ -187,9 +223,10 @@ class TestPPPoEClient(VppTestCase):
                 self.assertIn("state Offer", state)
                 self.assertIn("ac-name 'test-ac'", state)
                 self.assertIn(wan.remote_mac.lower(), state.lower())
-                self.assertNotIn(wan.name, self.vapi.cli("show pppoe client dial"))
+                self.assertNotIn(wan.name, self.vapi.cli("show pppoe client"))
                 self.assertNotIn("client-mode", self.vapi.cli("show pppoe session"))
                 self.pg_enable_capture(self.pg_interfaces)
+                self.vapi.cli(config_cmd)
                 self.vapi.cli(start)
                 padr = wan.get_capture(1, timeout=2)[0]
                 self.assertNotIn(wan.name,
@@ -198,7 +235,7 @@ class TestPPPoEClient(VppTestCase):
                 padr = self.send_and_expect(wan, [pado], wan)[0]
             self.assertEqual(padr[PPPoED].code, 0x19)
             self.assertIn("ac-name 'test-ac' selection auto",
-                          self.vapi.cli("show pppoe client dial"))
+                          self.vapi.cli("show pppoe client"))
             self.assertEqual(self.find_tag(padr, 0x0103), token)
             self.assertEqual(self.find_tag(padr, 0x0104), cookie)
             self.assertEqual(self.find_tag(padr, 0x0110), relay)
@@ -228,7 +265,7 @@ class TestPPPoEClient(VppTestCase):
 
             # Incorrect identifier must not advance the local FSM.
             self.pg_send(wan, [control(2, (local_id + 1) & 0xff, options)])
-            state = self.vapi.cli("show pppoe client dial")
+            state = self.vapi.cli("show pppoe client")
             self.assertNotIn("lcp Opened", state)
             peer_options = b"\x01\x04\x05\xd4"
             if auth == 0xC023:
@@ -323,7 +360,7 @@ class TestPPPoEClient(VppTestCase):
             self.pg_send(wan, [ncp_packet(0x8057, 2, ipv6cp[3], iid)])
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
-                state = self.vapi.cli("show pppoe client dial")
+                state = self.vapi.cli("show pppoe client")
                 if "ipcp Opened" in state and "ipv6cp Opened" in state:
                     break
                 time.sleep(0.05)
@@ -371,7 +408,7 @@ class TestPPPoEClient(VppTestCase):
             self.pg_send(wan, [padt])
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
-                state = self.vapi.cli("show pppoe client dial")
+                state = self.vapi.cli("show pppoe client")
                 if "network-interface" not in state:
                     break
                 time.sleep(0.05)
@@ -379,10 +416,13 @@ class TestPPPoEClient(VppTestCase):
             self.assertNotIn("client-mode", self.vapi.cli("show pppoe session"))
             self.assertNotIn(name, self.vapi.cli("show interface address"))
         finally:
-            if wan.name in self.vapi.cli("show pppoe client dial"):
-                self.vapi.cli(f"pppoe client dial stop interface {wan.name}")
-            elif wan.name in self.vapi.cli("show pppoe client discovery"):
-                self.vapi.cli(f"pppoe client discovery stop interface {wan.name}")
+            state = self.vapi.cli("show pppoe client")
+            if wan.name in state and "state Configured" not in state:
+                self.vapi.cli(f"pppoe client disconnect interface {wan.name}")
+            if wan.name in self.vapi.cli("show pppoe client discovery"):
+                self.vapi.cli(f"pppoe client discover interface {wan.name} stop")
+            if "state Configured" in self.vapi.cli("show pppoe client"):
+                self.vapi.cli(f"set pppoe client interface {wan.name} del")
 
 
 if __name__ == "__main__":
