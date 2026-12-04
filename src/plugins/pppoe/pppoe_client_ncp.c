@@ -14,6 +14,7 @@ enum
   NCP_CONF_REJ = 4,
   NCP_TERM_REQ = 5,
   NCP_TERM_ACK = 6,
+  NCP_CODE_REJ = 7,
 };
 
 static u8
@@ -201,7 +202,8 @@ pppoe_ncp_input (pppoe_ncp_t *ncp, const u8 *data, u16 len,
   u16 n = plen - 4;
   u8 expected[10];
   u8 expected_len = ncp_option (ncp, expected);
-  u8 matching = ncp->request_sent && !pppoe_fsm_local_acked (ncp->state) && id == ncp->id;
+  u8 matching = ncp->request_sent && !pppoe_fsm_local_acked (ncp->state) &&
+                id == ncp->id;
 
   switch (code)
     {
@@ -227,7 +229,7 @@ pppoe_ncp_input (pppoe_ncp_t *ncp, const u8 *data, u16 len,
         return;
       clib_memcpy_fast (ncp->local, opt + 2, ncp_value_size (ncp));
       ncp->request_sent = 0;
-       ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_RCN);
+      ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_RCN);
       ncp->id++;
       ncp->deadline = now;
       break;
@@ -239,7 +241,16 @@ pppoe_ncp_input (pppoe_ncp_t *ncp, const u8 *data, u16 len,
       ncp_send (ncp, send, ctx, NCP_TERM_ACK, id, 0, 0);
       ncp->state = PPPOE_NCP_FAILED;
       break;
+    case NCP_TERM_ACK:
+      break;
+    case NCP_CODE_REJ:
+      if (n && opt[0] >= NCP_CONF_REQ && opt[0] <= NCP_CODE_REJ)
+        ncp->state = PPPOE_NCP_FAILED;
+      break;
     default:
+      if (ncp->peer_mru >= 8)
+        ncp_send (ncp, send, ctx, NCP_CODE_REJ, ++ncp->code_reject_id,
+                  data, clib_min (plen, ncp->peer_mru - 4));
       break;
     }
 }
