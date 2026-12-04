@@ -7,6 +7,7 @@
 
 #define PPPOE_LCP_PROTOCOL 0xc021
 #define PPPOE_LCP_MRU 1492
+#define PPPOE_LCP_MAX_MRU 1500
 
 /* The negotiation subset of RFC 1661: both directions must be acknowledged
  * independently. The enclosing discovery process owns state and timers.
@@ -35,6 +36,7 @@ typedef struct
   u8 request_magic;
   u8 nak_count;
   u16 peer_auth;
+  u16 max_mru; /* discovery-confirmed PPP information limit */
   u16 local_mru;
   u16 peer_mru;
   u32 local_magic;

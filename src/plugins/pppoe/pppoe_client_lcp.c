@@ -112,12 +112,12 @@ lcp_adjust_options (pppoe_lcp_t *lcp, const u8 *data, u16 len, int reject)
               if (reject)
                 {
                   mru_enabled = 0;
-                  mru = PPPOE_LCP_MRU;
+                  mru = lcp->max_mru;
                 }
               else
                 {
                   mru = lcp_u16 (data + 2);
-                  if (mru < LCP_MIN_MRU || mru > PPPOE_LCP_MRU)
+                  if (mru < LCP_MIN_MRU || mru > lcp->max_mru)
                     return 0;
                 }
             }
@@ -159,7 +159,7 @@ lcp_send_packet (pppoe_lcp_send_fn send, void *ctx, u8 code, u8 id,
   u8 *packet = 0;
   u16 total = len + 4;
   u8 header[4] = { code, id, total >> 8, total & 0xff };
-  if (total > PPPOE_LCP_MRU)
+  if (total > PPPOE_LCP_MAX_MRU)
     return 0;
   vec_add (packet, header, sizeof (header));
   if (len)
@@ -174,6 +174,7 @@ pppoe_lcp_start (pppoe_lcp_t *lcp)
 {
   u8 id = lcp->id + 1;
   u8 auth_supported = lcp->auth_supported;
+  u16 max_mru = lcp->max_mru;
   u32 magic_seed = lcp->magic_seed;
   u64 cycles = clib_cpu_time_now ();
   u32 echo_interval = lcp->echo_interval;
@@ -184,8 +185,9 @@ pppoe_lcp_start (pppoe_lcp_t *lcp)
   lcp->echo_interval = echo_interval;
   lcp->echo_failures = echo_failures;
   lcp->state = PPPOE_LCP_REQ_SENT;
-  lcp->local_mru = PPPOE_LCP_MRU;
-  lcp->peer_mru = PPPOE_LCP_MRU;
+  lcp->max_mru = max_mru ? max_mru : PPPOE_LCP_MRU;
+  lcp->local_mru = lcp->max_mru;
+  lcp->peer_mru = lcp->max_mru;
   lcp->request_mru = 1;
   lcp->request_magic = 1;
   lcp->magic_seed = magic_seed ^ (u32) cycles ^ (u32) (cycles >> 32) ^
@@ -286,7 +288,7 @@ lcp_peer_request (pppoe_lcp_t *lcp, u8 id, const u8 *data, u16 len,
   u32 suggested_magic = 0;
   u8 have_mru = 0, have_magic = 0, have_auth = 0;
   u16 auth = 0;
-  u16 peer_mru = PPPOE_LCP_MRU;
+  u16 peer_mru = lcp->max_mru;
   u32 magic = 0;
   const u8 *p = data;
   u16 remaining = len;
@@ -300,10 +302,10 @@ lcp_peer_request (pppoe_lcp_t *lcp, u8 id, const u8 *data, u16 len,
         {
           have_mru = 1;
           peer_mru = lcp_u16 (p + 2);
-          if (peer_mru < LCP_MIN_MRU || peer_mru > PPPOE_LCP_MRU)
+          if (peer_mru < LCP_MIN_MRU || peer_mru > lcp->max_mru)
             {
-              u8 opt[4] = { LCP_OPT_MRU, 4, PPPOE_LCP_MRU >> 8,
-                            PPPOE_LCP_MRU & 0xff };
+              u8 opt[4] = { LCP_OPT_MRU, 4, lcp->max_mru >> 8,
+                            lcp->max_mru & 0xff };
               vec_add (nak, opt, sizeof (opt));
               vec_add (unacceptable, p, n);
             }

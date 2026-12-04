@@ -63,6 +63,22 @@ offer is reused only when it satisfies the requested selectors. Otherwise
 a new PADI is sent. Selectors persist across automatic redial; there is
 no fallback to a different AC. Show output includes the offered AC name,
 peer MAC and dial selection mode.
+
+Configure `service-name <name>` for exact byte matching; the default is an
+empty Service-Name. PADO must include the requested service and PADS must
+contain exactly one matching service. A correlated zero-session PADS error
+is counted and retried; `show pppoe client statistics` shows its last tag.
+PADI is bounded to 1484 bytes including the PPPoE header (RFC 2516).
+
+Configure `max-payload 1500` to opt into RFC 4638 discovery. The access
+hardware and software MTU must accommodate 1508 bytes (plus VLAN overhead
+in the hardware budget). The tag must be echoed in both PADO and PADS;
+otherwise LCP stays at 1492. LCP MRU negotiation is bounded by that result.
+No access MTU is changed automatically. If access capacity falls during an
+extended session, the link closes and redials. Full-size echo path testing
+and real AC interoperability remain pending. These two configuration options
+are currently CLI-only; the existing binary config message replaces the
+configuration with default service and payload settings.
 Discovery input is handed to the main thread with a bounded pending-buffer
 count. PADS starts the native LCP negotiation subset (RFC 1661). LCP requires
 an exact Configure-Ack of our request and acknowledgement of the peer's
@@ -89,7 +105,7 @@ CPU time, process identity and client identity. It Naks zero or colliding
 peer Magic-Numbers and uses the negotiated values in Echo packets.
 Configure-Nak and Configure-Reject are validated before applying changes;
 rejects must match the ordered subset of the last request. Rejecting MRU
-or Magic-Number disables that option, retaining the PPPoE 1492 cap and
+or Magic-Number disables that option, retaining the discovery MRU cap and
 zero local magic when not negotiated. Unsupported peer authentication
 protocols receive a CHAP-MD5 suggestion when credentials are configured.
 After five consecutive Configure-Naks, unacceptable peer options are
@@ -149,9 +165,9 @@ Managed interfaces use the existing PPPoE encapsulation/decapsulation and
 are named pppoe_client<N>. The MTU is the smaller of the negotiated MRUs.
 IPv4 and IPv6 ingress are enabled independently. Optional `default-route`
 installs a low-priority interface route for each opened family. Stop,
-PADT, access-link loss, LCP/auth failure or loss of an already opened NCP
+PADT, access-link loss or LCP/auth failure
 removes the owned routes and addresses and deletes the managed interface.
-NCP loss currently restarts the entire link. Do not change a managed
+A single NCP loss withdraws only that family. Do not change a managed
 interface's VRF or manually provision its negotiated addresses. Global IPv6
 address/prefix provisioning is outside IPv6CP. No default route is added
 unless explicitly requested.

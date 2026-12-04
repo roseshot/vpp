@@ -14,6 +14,8 @@ typedef struct
 {
   u8 *username;                 /* borrowed input vectors */
   u8 *password;
+  u8 *service_name;
+  u16 max_payload; /* zero selects the RFC 2516 default */
   pppoe_client_ac_t ac;
   u32 echo_interval;
   u32 echo_failures;

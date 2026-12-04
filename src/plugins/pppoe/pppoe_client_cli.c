@@ -28,12 +28,16 @@ client_config_command (vlib_main_t *vm, cli_ctx_t *ctx)
   cfg.username = user ? user->str : 0;
   cfg.password = password ? password->str : 0;
   cfg.ac = client_cli_ac (ctx);
+  cli_value_t *service = cli_get (ctx, "service-name");
+  cfg.service_name = service ? service->str : 0;
+  cfg.max_payload = cli_u64 (ctx, "max-payload", 0);
   cfg.default_route = cli_flag (ctx, "default-route");
   cfg.echo_interval = cli_u64 (ctx, "echo-interval", cfg.echo_interval);
   cfg.echo_failures = cli_u64 (ctx, "echo-failures", cfg.echo_failures);
   u8 del = cli_flag (ctx, "del");
   clib_error_t *error;
-  if (del && (user || password || cfg.ac.name || cfg.ac.mac_set ||
+  if (del && (user || password || service || cfg.max_payload ||
+              cfg.ac.name || cfg.ac.mac_set ||
               cfg.default_route || cli_get (ctx, "echo-interval") ||
               cli_get (ctx, "echo-failures")))
     error = clib_error_return (0, "del does not accept configuration options");
@@ -106,6 +110,9 @@ VLIB_CLI_COMMAND (pppoe_client_config_command, static) = {
     CLI_OPT_KEYWORD ("password", cli_type_string, .requires = "username"),
     CLI_OPT_KEYWORD ("ac-name", cli_type_string),
     CLI_OPT_KEYWORD ("ac-mac", cli_type_mac_address),
+    CLI_OPT_KEYWORD ("service-name", cli_type_string),
+    CLI_OPT_KEYWORD ("max-payload", cli_type_u32, .min = 1492, .max = 1500,
+                     .help = "1492 or 1500; RFC 4638 requires access MTU 1508"),
     CLI_FLAG ("default-route"),
     CLI_OPT_KEYWORD ("echo-interval", cli_type_u32, .max = 3600,
                      .help = "Seconds between probes; zero disables probing"),

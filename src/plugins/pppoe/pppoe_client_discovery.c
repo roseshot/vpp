@@ -21,6 +21,7 @@ enum
   TAG_HOST_UNIQ = 0x0103,
   TAG_AC_COOKIE = 0x0104,
   TAG_RELAY = 0x0110,
+  TAG_MAX_PAYLOAD = 0x0120,
 };
 
 typedef enum
@@ -47,6 +48,7 @@ typedef struct
   u8 mac[6];
   u8 *name;
   u8 *tags;
+  u16 max_payload;
 } discovery_offer_t;
 
 typedef struct
@@ -59,6 +61,10 @@ typedef struct
   u8 peer[6];
   u8 *ac_name;
   u8 *wanted_ac_name;
+  u8 *service_name;
+  u16 requested_payload, advertised_payload, offered_payload;
+  u16 last_error_tag;
+  u64 discovery_errors;
   u8 wanted_ac_mac[6];
   u8 wanted_ac_mac_set;
   u64 host_uniq;
@@ -100,6 +106,8 @@ enum
   DISC_EVENT_KICK,
   DISC_MAX_PENDING = 128,
   DISC_MAX_PAYLOAD = 1494,
+  DISC_MAX_PADI_TAGS = 1478,
+  DISC_MAX_SERVICE = 1456,
   DISC_OFFER_LIFETIME = 15,
   DISC_MAX_OFFERS = 32,
 };
@@ -126,6 +134,7 @@ config_free (pppoe_client_config_t *cfg)
   pppoe_auth_t auth = { .username = cfg->username, .secret = cfg->password };
   pppoe_auth_free (&auth);
   vec_free (cfg->ac.name);
+  vec_free (cfg->service_name);
   clib_memset (cfg, 0, sizeof (*cfg));
 }
 
@@ -188,10 +197,34 @@ discovery_select_offer (discovery_client_t *c, const discovery_offer_t *o)
   vec_free (c->padr_tags);
   c->ac_name = vec_dup (o->name);
   c->padr_tags = vec_dup (o->tags);
+  c->offered_payload = o->max_payload;
   clib_memcpy_fast (c->peer, o->mac, 6);
 }
 
 static void discovery_remove (discovery_client_t *c);
+
+/* Conservatively include VLAN bytes in the access hardware budget.
+ * Do not assume a software MTU change increases physical frame capacity. */
+static u16
+discovery_access_payload (discovery_client_t *c)
+{
+  vnet_main_t *vnm = vnet_get_main ();
+  if (c->requested_payload != PPPOE_LCP_MAX_MRU ||
+      !vnet_sw_interface_is_api_valid (vnm, c->sw_if_index))
+    return PPPOE_LCP_MRU;
+  vnet_hw_interface_t *hw = vnet_get_sup_hw_interface (vnm, c->sw_if_index);
+  u8 *rewrite = pppoe_client_eth_rewrite (vnm, c->sw_if_index, c->peer,
+                                          ETHERNET_TYPE_PPPOE_DISCOVERY);
+  u32 l2 = vec_len (rewrite);
+  vec_free (rewrite);
+  if (l2 >= sizeof (ethernet_header_t) &&
+      vnet_hw_interface_get_mtu (vnm, hw->hw_if_index) >=
+        PPPOE_LCP_MAX_MRU + 8 + l2 - sizeof (ethernet_header_t) &&
+      vnet_sw_interface_get_mtu (vnm, c->sw_if_index, VNET_MTU_L3) >=
+        PPPOE_LCP_MAX_MRU + 8)
+    return PPPOE_LCP_MAX_MRU;
+  return PPPOE_LCP_MRU;
+}
 
 static void
 discovery_restart (discovery_client_t *c)
@@ -211,6 +244,9 @@ discovery_restart (discovery_client_t *c)
   discovery_offers_free (c);
   c->state = DISC_WAIT_PADO;
   c->lcp.state = PPPOE_LCP_DOWN;
+  c->lcp.max_mru = PPPOE_LCP_MRU;
+  c->advertised_payload = discovery_access_payload (c);
+  c->offered_payload = PPPOE_LCP_MRU;
   pppoe_auth_reset (&c->auth);
   pppoe_ncp_reset (&c->ipcp);
   pppoe_ncp_reset (&c->ipv6cp);
@@ -237,7 +273,15 @@ discovery_send (vlib_main_t *vm, discovery_client_t *c, u8 code)
       !vnet_sw_interface_is_admin_up (vnm, c->sw_if_index))
     return;
   if (code == DISC_PADI)
-    discovery_append_tag (&tags, TAG_SERVICE, 0, 0);
+    {
+      discovery_append_tag (&tags, TAG_SERVICE, c->service_name,
+                            vec_len (c->service_name));
+      if (c->advertised_payload > PPPOE_LCP_MRU)
+        {
+          u16 value = clib_host_to_net_u16 (c->advertised_payload);
+          discovery_append_tag (&tags, TAG_MAX_PAYLOAD, &value, 2);
+        }
+    }
   else if (code == DISC_PADR)
     tags = vec_dup (c->padr_tags);
   if (code != DISC_PADT)
@@ -251,6 +295,7 @@ discovery_send (vlib_main_t *vm, discovery_client_t *c, u8 code)
   u32 l2_len = vec_len (rewrite);
   length = l2_len + sizeof (*ph) + vec_len (tags);
   if (vec_len (tags) > DISC_MAX_PAYLOAD ||
+      (code == DISC_PADI && vec_len (tags) > DISC_MAX_PADI_TAGS) ||
       length > vlib_buffer_get_default_data_size (vm) ||
       vlib_buffer_alloc (vm, &bi, 1) != 1)
     goto done;
@@ -486,12 +531,18 @@ format_discovery_ac_name (u8 *s, va_list *args)
   return format (s, "'");
 }
 
+/* Return 1 for a valid offer/confirmation, 2 for a correlated PADS error,
+ * and 0 for malformed or unrelated packets. Only selected tags enter PADR. */
 static int
 discovery_parse_tags (discovery_client_t *c, const u8 *data, u16 len,
-                      u8 require_ac, u8 **padr_tags, u8 **ac_name)
+                      u8 require_ac, u8 **padr_tags, u8 **ac_name,
+                      u16 *max_payload, u16 *error_tag)
 {
   u8 have_host = 0, have_service = 0, have_ac = 0;
-  u8 have_cookie = 0, have_relay = 0;
+  u8 have_cookie = 0, have_relay = 0, have_max = 0;
+  u16 service_count = 0;
+  *max_payload = PPPOE_LCP_MRU;
+  *error_tag = 0;
 
   while (len)
     {
@@ -519,9 +570,10 @@ discovery_parse_tags (discovery_client_t *c, const u8 *data, u16 len,
           have_host = 1;
           break;
         case TAG_SERVICE:
-          if (!have_service)
-            discovery_append_tag (padr_tags, type, data, n);
-          have_service = 1;
+          service_count++;
+          if (n == vec_len (c->service_name) &&
+              (!n || !clib_memcmp (data, c->service_name, n)))
+            have_service = 1;
           break;
         case TAG_AC_NAME:
           if (have_ac)
@@ -533,19 +585,35 @@ discovery_parse_tags (discovery_client_t *c, const u8 *data, u16 len,
         case TAG_AC_COOKIE:
           if (have_cookie)
             return 0;
-          discovery_append_tag (padr_tags, type, data, n);
+          if (require_ac)
+            discovery_append_tag (padr_tags, type, data, n);
           have_cookie = 1;
           break;
         case TAG_RELAY:
           if (have_relay)
             return 0;
-          discovery_append_tag (padr_tags, type, data, n);
+          if (require_ac)
+            discovery_append_tag (padr_tags, type, data, n);
           have_relay = 1;
+          break;
+        case TAG_MAX_PAYLOAD:
+          if (have_max || n != 2)
+            return 0;
+          have_max = 1;
+          if (c->advertised_payload > PPPOE_LCP_MRU &&
+              (!require_ac ? c->offered_payload : c->advertised_payload) ==
+                PPPOE_LCP_MAX_MRU &&
+              data[0] == (PPPOE_LCP_MAX_MRU >> 8) &&
+              data[1] == (PPPOE_LCP_MAX_MRU & 0xff))
+            *max_payload = PPPOE_LCP_MAX_MRU;
           break;
         case 0x0201: /* Service-Name-Error */
         case 0x0202: /* AC-System-Error */
         case 0x0203: /* Generic-Error */
-          return 0;
+          if (*error_tag)
+            return 0;
+          *error_tag = type;
+          break;
         default:
           break;
         }
@@ -553,8 +621,23 @@ discovery_parse_tags (discovery_client_t *c, const u8 *data, u16 len,
       len -= n;
     }
 
-  return have_host && have_service && (!require_ac || have_ac) &&
-         vec_len (*padr_tags) + 4 + sizeof (c->host_uniq) <= DISC_MAX_PAYLOAD;
+  if (!have_host)
+    return 0;
+  if (*error_tag)
+    return require_ac ? 0 : 2;
+  if (!have_service || (require_ac ? !have_ac : service_count != 1))
+    return 0;
+  if (require_ac)
+    {
+      discovery_append_tag (padr_tags, TAG_SERVICE, c->service_name,
+                            vec_len (c->service_name));
+      if (*max_payload > PPPOE_LCP_MRU)
+        {
+          u16 value = clib_host_to_net_u16 (*max_payload);
+          discovery_append_tag (padr_tags, TAG_MAX_PAYLOAD, &value, 2);
+        }
+    }
+  return vec_len (*padr_tags) + 4 + sizeof (c->host_uniq) <= DISC_MAX_PAYLOAD;
 }
 
 static void
@@ -570,6 +653,7 @@ discovery_rx (vlib_main_t *vm, uword event)
   u16 len, sid, type;
   u32 l2_len;
   u8 *tags = 0, *ac_name = 0;
+  u16 max_payload = PPPOE_LCP_MRU, error_tag = 0;
 
   if (!c || generation !=
               pppoe_main.discovery_generation_by_sw_if_index[c->sw_if_index] ||
@@ -586,14 +670,16 @@ discovery_rx (vlib_main_t *vm, uword event)
   ph = (void *) ((u8 *) eth + l2_len);
   len = clib_net_to_host_u16 (ph->length);
   sid = clib_net_to_host_u16 (ph->session_id);
-  if (ph->ver_type != PPPOE_VER_TYPE || len > DISC_MAX_PAYLOAD ||
+  if (ph->ver_type != PPPOE_VER_TYPE ||
+      len > (type == ETHERNET_TYPE_PPPOE_SESSION ?
+               c->lcp.max_mru + 2 : DISC_MAX_PAYLOAD) ||
       len > b->current_length - l2_len - sizeof (*ph))
     goto done;
 
   if (type == ETHERNET_TYPE_PPPOE_SESSION)
     {
       if (c->state == DISC_ESTABLISHED && !ph->code &&
-          sid == c->session_id && len >= 2 &&
+          sid == c->session_id && len >= 2 && len - 2 <= c->lcp.local_mru &&
           !clib_memcmp (eth->src_address, c->peer, 6))
         {
           c->ppp_rx++;
@@ -662,7 +748,8 @@ discovery_rx (vlib_main_t *vm, uword event)
        (!c->dial && c->state == DISC_OFFER &&
         c->deadline > vlib_time_now (vm))) &&
       ph->code == DISC_PADO && !sid &&
-      discovery_parse_tags (c, (u8 *) (ph + 1), len, 1, &tags, &ac_name) &&
+      discovery_parse_tags (c, (u8 *) (ph + 1), len, 1, &tags, &ac_name,
+                            &max_payload, &error_tag) == 1 &&
       discovery_ac_matches (c->wanted_ac_name, c->wanted_ac_mac,
                             c->wanted_ac_mac_set, ac_name, eth->src_address))
     {
@@ -682,6 +769,7 @@ discovery_rx (vlib_main_t *vm, uword event)
           clib_memcpy_fast (o->mac, eth->src_address, 6);
           o->name = ac_name;
           o->tags = tags;
+          o->max_payload = max_payload;
           ac_name = tags = 0;
           if (c->state == DISC_WAIT_PADO)
             {
@@ -696,6 +784,7 @@ discovery_rx (vlib_main_t *vm, uword event)
           clib_memcpy_fast (c->peer, eth->src_address, 6);
           vec_free (c->padr_tags);
           c->padr_tags = tags;
+          c->offered_payload = max_payload;
           tags = 0;
           vec_free (c->ac_name);
           c->ac_name = ac_name;
@@ -706,20 +795,30 @@ discovery_rx (vlib_main_t *vm, uword event)
         }
     }
   else if (c->state == DISC_WAIT_PADS && ph->code == DISC_PADS &&
-           sid && sid != 0xffff &&
-           !clib_memcmp (eth->src_address, c->peer, 6) &&
-           discovery_parse_tags (c, (u8 *) (ph + 1), len, 0, &tags,
-                                 &ac_name) &&
-           (!ac_name ||
-            discovery_ac_matches (c->ac_name, c->peer, 1, ac_name,
-                                  eth->src_address)))
+           !clib_memcmp (eth->src_address, c->peer, 6))
     {
-      c->pads_rx++;
-      c->session_id = sid;
-      c->state = DISC_ESTABLISHED;
-      vec_free (c->padr_tags);
-      pppoe_lcp_start (&c->lcp);
-      /* IP forwarding remains disabled until NCP succeeds. */
+      int result = discovery_parse_tags (c, (u8 *) (ph + 1), len, 0, &tags,
+                                         &ac_name, &max_payload, &error_tag);
+      if (result == 2 && !sid)
+        {
+          c->discovery_errors++;
+          c->last_error_tag = error_tag;
+          discovery_restart (c);
+          c->deadline = vlib_time_now (vm) + PPPOE_FSM_RESTART_TIME;
+        }
+      else if (result == 1 && sid && sid != 0xffff &&
+               (!ac_name ||
+                discovery_ac_matches (c->ac_name, c->peer, 1, ac_name,
+                                      eth->src_address)))
+        {
+          c->pads_rx++;
+          c->session_id = sid;
+          c->state = DISC_ESTABLISHED;
+          vec_free (c->padr_tags);
+          c->lcp.max_mru = clib_min (max_payload, discovery_access_payload (c));
+          pppoe_lcp_start (&c->lcp);
+          /* IP forwarding remains disabled until NCP succeeds. */
+        }
     }
   else if (c->state == DISC_ESTABLISHED && ph->code == DISC_PADT &&
            sid == c->session_id &&
@@ -820,6 +919,9 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
             }
           if (c->state == DISC_ESTABLISHED)
             {
+              if (c->lcp.max_mru > discovery_access_payload (c) &&
+                  !discovery_lcp_closing (c))
+                discovery_begin_close (c, now);
               pppoe_lcp_tick (&c->lcp, now, discovery_lcp_send, c);
               if (discovery_lcp_closing (c))
                 {
@@ -898,6 +1000,7 @@ discovery_remove (discovery_client_t *c)
   vec_free (c->padr_tags);
   vec_free (c->ac_name);
   vec_free (c->wanted_ac_name);
+  vec_free (c->service_name);
   discovery_offers_free (c);
   pppoe_auth_free (&c->auth);
   pool_put (clients, c);
@@ -989,10 +1092,17 @@ pppoe_client_configure (vlib_main_t *vm, u32 sw_if_index,
     return clib_error_return_code (0, VNET_API_ERROR_INVALID_VALUE, 0,
                                    "invalid echo interval or failure count");
 
+  if (vec_len (cfg->service_name) > DISC_MAX_SERVICE ||
+      (cfg->max_payload && cfg->max_payload != PPPOE_LCP_MRU &&
+       cfg->max_payload != PPPOE_LCP_MAX_MRU))
+    return clib_error_return_code (0, VNET_API_ERROR_INVALID_VALUE, 0,
+                                   "invalid service name or max payload");
+
   pppoe_client_config_t copy = *cfg;
   copy.username = vec_dup (cfg->username);
   copy.password = vec_dup (cfg->password);
   copy.ac.name = vec_dup (cfg->ac.name);
+  copy.service_name = vec_dup (cfg->service_name);
   if (!entry)
     {
       pool_get_zero (configs, entry);
@@ -1030,6 +1140,10 @@ client_start (vlib_main_t *vm, u32 sw_if_index, u8 dial,
   vnet_hw_interface_t *hw = vnet_get_sup_hw_interface (vnm, sw_if_index);
   u8 reuse_offer = 0;
   if (dial && c && c->state == DISC_OFFER &&
+      vec_len (c->service_name) == vec_len (cfg->service_name) &&
+      (!vec_len (cfg->service_name) ||
+       !clib_memcmp (c->service_name, cfg->service_name, vec_len (cfg->service_name))) &&
+      c->requested_payload == cfg->max_payload &&
       c->deadline > vlib_time_now (vm) &&
       vnet_sw_interface_is_up (vnm, sw_if_index) &&
       !clib_memcmp (c->local, hw->hw_address, 6))
@@ -1052,7 +1166,11 @@ client_start (vlib_main_t *vm, u32 sw_if_index, u8 dial,
       c->network.sw_if_index = ~0;
     }
   c->dial = dial;
+  vec_free (c->wanted_ac_name);
   c->wanted_ac_name = vec_dup (ac->name);
+  vec_free (c->service_name);
+  c->service_name = vec_dup (cfg->service_name);
+  c->requested_payload = cfg->max_payload;
   c->wanted_ac_mac_set = ac->mac_set;
   clib_memcpy_fast (c->wanted_ac_mac, ac->mac, 6);
   c->network.default_route = cfg->default_route;
@@ -1100,6 +1218,12 @@ pppoe_client_discover (vlib_main_t *vm, u32 sw_if_index, u8 stop)
     }
 
   pppoe_client_config_t defaults = PPPOE_CLIENT_CONFIG_DEFAULTS;
+  client_config_entry_t *entry = config_find (sw_if_index);
+  if (entry)
+    {
+      defaults.service_name = entry->cfg.service_name;
+      defaults.max_payload = entry->cfg.max_payload;
+    }
   return client_start (vm, sw_if_index, 0, &defaults, &defaults.ac);
 }
 
@@ -1155,6 +1279,9 @@ client_show_config (vlib_main_t *vm, const pppoe_client_config_t *cfg)
                    cfg->echo_interval, cfg->echo_failures);
   vlib_cli_output (vm, "  configured-ac-name %U",
                    format_discovery_ac_name, cfg->ac.name);
+  vlib_cli_output (vm, "  configured-service-name %U max-payload %u",
+                   format_discovery_ac_name, cfg->service_name,
+                   cfg->max_payload ? cfg->max_payload : PPPOE_LCP_MRU);
   if (cfg->ac.mac_set)
     vlib_cli_output (vm, "  configured-ac-mac %U",
                      format_ethernet_address, cfg->ac.mac);
@@ -1210,6 +1337,9 @@ pppoe_client_show (vlib_main_t *vm, u32 sw_if_index, u8 verbose)
                        format_discovery_ac_name, c->ac_name,
                        c->wanted_ac_name || c->wanted_ac_mac_set ?
                          "explicit" : "auto");
+      vlib_cli_output (vm, "  service-name %U advertised-payload %u max-mru %u",
+                       format_discovery_ac_name, c->service_name,
+                       c->advertised_payload, c->lcp.max_mru);
       if (c->wanted_ac_name)
         vlib_cli_output (vm, "  requested-ac-name %U",
                          format_discovery_ac_name, c->wanted_ac_name);
@@ -1254,6 +1384,8 @@ pppoe_client_show_statistics (vlib_main_t *vm, u32 sw_if_index)
                        c->sw_if_index, c->dial ? "dial" : "discovery",
                        c->padi_tx, c->pado_rx, c->padr_tx, c->pads_rx,
                        c->padt_tx, c->padt_rx, c->ppp_tx, c->ppp_rx);
+      vlib_cli_output (vm, "  discovery-errors %llu last-error-tag 0x%04x",
+                       c->discovery_errors, c->last_error_tag);
     }
 }
 

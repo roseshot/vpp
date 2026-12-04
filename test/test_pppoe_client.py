@@ -355,8 +355,13 @@ class TestPPPoEClient(VppTestCase):
         """IPCP renegotiation and IPv6CP termination preserve the PPP session."""
         self.native_discovery(ncp_lifecycle=True)
 
+    def test_named_service(self):
+        """Accept only the requested Service-Name through PADO and PADS."""
+        self.native_discovery(service_name=b"test-service")
+
     def native_discovery(self, auth=0, probe=False, termination="padt",
-                         lcp_options="default", ncp_lifecycle=False):
+                         lcp_options="default", ncp_lifecycle=False,
+                         service_name=b""):
         self.create_pg_interfaces(range(2))
         wan, lan = self.pg_interfaces
         wan.admin_up()
@@ -367,6 +372,8 @@ class TestPPPoEClient(VppTestCase):
         self.pg_enable_capture(self.pg_interfaces)
         start = f"pppoe client dial interface {wan.name}"
         config_cmd = f"set pppoe client interface {wan.name} echo-interval 0"
+        if service_name:
+            config_cmd += " service-name " + service_name.decode("ascii")
         if auth:
             config_cmd += " username test-user password test-secret"
         if probe:
@@ -378,7 +385,8 @@ class TestPPPoEClient(VppTestCase):
             padi = wan.get_capture(1, timeout=2)[0]
             self.assertEqual(padi[PPPoED].code, 0x09)
             token = self.find_tag(padi, 0x0103)
-            service = self.tag(0x0101)
+            self.assertEqual(self.find_tag(padi, 0x0101), service_name)
+            service = self.tag(0x0101, service_name)
             host = self.tag(0x0103, token)
             cookie = b"test-cookie"
             relay = b"test-relay"
@@ -390,6 +398,12 @@ class TestPPPoEClient(VppTestCase):
                     + self.tag(0x0104, cookie) + self.tag(0x0110, relay)
                 )
             )
+            if service_name:
+                wrong = (Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8863)
+                         / PPPoED(code=0x07, sessionid=0)
+                         / Raw(self.tag(0x0101, b"wrong") + host
+                               + self.tag(0x0102, b"test-ac")))
+                self.send_and_assert_no_replies(wan, [wrong], timeout=0.2)
             if probe:
                 # A PADO alone must not trigger PADR or PPP negotiation.
                 self.send_and_assert_no_replies(wan, [pado])
@@ -413,11 +427,18 @@ class TestPPPoEClient(VppTestCase):
             self.assertEqual(self.find_tag(padr, 0x0103), token)
             self.assertEqual(self.find_tag(padr, 0x0104), cookie)
             self.assertEqual(self.find_tag(padr, 0x0110), relay)
+            self.assertEqual(self.find_tag(padr, 0x0101), service_name)
             pads = (
                 Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8863)
                 / PPPoED(code=0x65, sessionid=77)
                 / Raw(service + host + self.tag(0x0110, relay))
             )
+            if service_name:
+                for invalid in (self.tag(0x0101, b"wrong"), service + service):
+                    wrong = (Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8863)
+                             / PPPoED(code=0x65, sessionid=77)
+                             / Raw(invalid + host))
+                    self.send_and_assert_no_replies(wan, [wrong], timeout=0.2)
             req = self.send_and_expect(wan, [pads], wan)[0]
             self.assertEqual(req[PPPoE].sessionid, 77)
             # Read the LCP bytes directly; Scapy can dissect LCP into
