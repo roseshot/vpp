@@ -32,6 +32,8 @@ typedef struct
 
 #define PPPOE_VER_TYPE 0x11
 #define PPPOE_PADS 0x65
+#define PPPOE_CLIENT_IP4 1
+#define PPPOE_CLIENT_IP6 2
 
 typedef struct
 {
@@ -42,6 +44,9 @@ typedef struct
   u16 session_id;
   /* Client sessions use an explicitly configured peer and access interface. */
   u8 is_client;
+  u8 is_managed;
+  u8 client_protocols;
+  u16 client_mru;
 
   /* session client addresses */
   ip46_address_t client_ip;
@@ -187,6 +192,8 @@ typedef struct
   u8 is_add;
   u8 is_ip6;
   u8 is_client;
+  u8 is_managed;
+  u16 client_mru;
   u16 session_id;
   ip46_address_t client_ip;
   u32 encap_if_index;
@@ -197,6 +204,27 @@ typedef struct
 
 int vnet_pppoe_add_del_session
   (vnet_pppoe_add_del_session_args_t * a, u32 * sw_if_indexp);
+
+/* Managed session configuration is owned by the discovery process. */
+typedef struct
+{
+  u32 sw_if_index;
+  u8 protocols;
+  u8 default_route;
+  ip4_address_t local4;
+  ip4_address_t peer4;
+  ip6_address_t local6;
+  u32 fib4;
+  u32 fib6;
+} pppoe_client_network_t;
+
+void pppoe_client_network_down (pppoe_client_network_t *net,
+                                vnet_pppoe_add_del_session_args_t *a);
+int pppoe_client_network_up (pppoe_client_network_t *net,
+                             vnet_pppoe_add_del_session_args_t *a,
+                             u8 protocols, const ip4_address_t *local4,
+                             const ip4_address_t *peer4,
+                             const ip6_address_t *local6, u16 mtu);
 
 typedef struct
 {

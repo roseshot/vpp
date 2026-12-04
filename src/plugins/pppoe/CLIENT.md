@@ -38,13 +38,12 @@ an exact Configure-Ack of our request and acknowledgement of the peer's
 request; it supports MRU, peer Magic-Number, Nak/Reject, bounded retries,
 Terminate-Request and passive Echo-Reply. PAP and CHAP-MD5 can be negotiated when credentials are configured. Neither PADS nor LCP Opened authorizes IP
 forwarding. IPCP and IPv6CP negotiate independently after authentication,
-but this experimental control plane deliberately does not publish the
-negotiated network-layer configuration yet. Do not combine the discovery command with a
+and publish the negotiated network-layer configuration on a managed PPPoE
+interface when each NCP opens. Do not combine the discovery command with a
 manually provisioned session on the same access interface.
 
 Next increments: complete LCP/auth/NCP event coverage;
-address/route lifecycle and
-negotiated MRU; reconnect, keepalive, API and integration tests. New protocol
+keepalive, complete lifecycle failure testing, API and integration tests. New protocol
 code should be written from RFCs using VPP pools, vectors and timers, without
 vendoring pppd or adding a new OpenSSL dependency.
 
@@ -64,11 +63,23 @@ recorded by the CLI transport/history or trace; PAP also sends a cleartext
 password on the PPP link. Do not use production credentials through this
 experimental CLI; a secure configuration interface is required.
 CHAP-MD5 uses VNET's existing raw hash API and fails closed if no MD5 engine
-is registered. The plugin adds no OpenSSL link dependency. Authentication
-completion still does not install addresses, routes or IP forwarding.
+is registered. The plugin adds no OpenSSL link dependency. Authentication completion alone still does not install addresses, routes
+or IP forwarding.
 
 IPCP requests an IPv4 address and accepts a nonzero unicast address from
 Configure-Nak; IPv6CP negotiates a local/peer 64-bit IID. The state and
 negotiated values are visible in show output. IPv6CP is not DHCPv6-PD and
 no global IPv6 prefix is assigned. Compression and DNS options are not yet
-negotiated. Neither NCP state publishes an IP interface or default route.
+negotiated. IPCP Opened installs a local /32 and a peer host route when the peer address
+is known. IPv6CP Opened enables the negotiated IPv6 link-local address.
+
+Managed interfaces use the existing PPPoE encapsulation/decapsulation and
+are named pppoe_client<N>. The MTU is the smaller of the negotiated MRUs.
+IPv4 and IPv6 ingress are enabled independently. Optional `default-route`
+installs a low-priority interface route for each opened family. Stop,
+PADT, access-link loss, LCP/auth failure or loss of an already opened NCP
+removes the owned routes and addresses and deletes the managed interface.
+NCP loss currently restarts the entire link. Do not change a managed
+interface's VRF or manually provision its negotiated addresses. Global IPv6
+address/prefix provisioning is outside IPv6CP. No default route is added
+unless explicitly requested.

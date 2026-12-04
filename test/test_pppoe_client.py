@@ -255,6 +255,23 @@ class TestPPPoEClient(VppTestCase):
             self.assertIn("auth Complete", state)
             self.assertIn("ipcp Opened local 192.0.2.2 peer 192.0.2.1", state)
             self.assertIn("ipv6cp Opened", state)
+            self.assertIn("network-interface pppoe_client", state)
+            self.assertIn("ip4 up ip6 up default-route no", state)
+            name = state.split("network-interface ", 1)[1].split()[0]
+            self.assertIn("192.0.2.2", self.vapi.cli(f"show interface address {name}"))
+            self.assertIn("client-mode", self.vapi.cli("show pppoe session"))
+            padt = (
+                Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8863)
+                / PPPoED(code=0xA7, sessionid=77)
+            )
+            self.pg_send(wan, [padt])
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                state = self.vapi.cli("show pppoe client discovery")
+                if "network-interface" not in state:
+                    break
+                time.sleep(0.05)
+            self.assertNotIn("network-interface", state)
             self.assertNotIn("client-mode", self.vapi.cli("show pppoe session"))
         finally:
             self.vapi.cli(f"pppoe client discovery stop interface {wan.name}")

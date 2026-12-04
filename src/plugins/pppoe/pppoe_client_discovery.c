@@ -53,6 +53,7 @@ typedef struct
   pppoe_auth_t auth;
   pppoe_ncp_t ipcp;
   pppoe_ncp_t ipv6cp;
+  pppoe_client_network_t network;
 } discovery_client_t;
 
 /* Only thread 0 touches the pool and protocol state. Workers only consult
@@ -92,8 +93,40 @@ discovery_append_tag (u8 **tags, u16 type, const void *value, u16 length)
 }
 
 static void
+discovery_session_args (discovery_client_t *c,
+                        vnet_pppoe_add_del_session_args_t *a)
+{
+  *a = (vnet_pppoe_add_del_session_args_t) {
+    .is_client = 1,
+    .is_managed = 1,
+    .session_id = c->session_id,
+    .encap_if_index = c->sw_if_index,
+    .client_mru = c->lcp.local_mru,
+  };
+  clib_memcpy_fast (a->client_mac, c->peer, 6);
+}
+
+static void
+discovery_network_down (discovery_client_t *c)
+{
+  vnet_pppoe_add_del_session_args_t a;
+  discovery_session_args (c, &a);
+  pppoe_client_network_down (&c->network, &a);
+}
+
+static void
 discovery_restart (discovery_client_t *c)
 {
+  discovery_network_down (c);
+  /* Invalidate queued control packets from the previous PPP session. */
+  if (pppoe_client_discovery_enabled (c->sw_if_index))
+    {
+      vlib_main_t *vm = vlib_get_main ();
+      vlib_worker_thread_barrier_sync (vm);
+      pppoe_main.discovery_generation_by_sw_if_index[c->sw_if_index] =
+        ++next_generation;
+      vlib_worker_thread_barrier_release (vm);
+    }
   vec_free (c->padr_tags);
   c->state = DISC_WAIT_PADO;
   c->lcp.state = PPPOE_LCP_DOWN;
@@ -244,6 +277,41 @@ discovery_ncp_sync (discovery_client_t *c)
     }
 }
 
+/* Synchronize negotiated families with the data plane. If an already
+ * published family closes, restart the link rather than leaving stale
+ * routes or adjacencies. A second family may open later on the same link.
+ */
+static int
+discovery_network_sync (discovery_client_t *c)
+{
+  u8 protocols = 0;
+  if (c->lcp.state == PPPOE_LCP_OPENED &&
+      c->auth.state == PPPOE_AUTH_COMPLETE)
+    {
+      if (c->ipcp.state == PPPOE_NCP_OPENED)
+        protocols |= PPPOE_CLIENT_IP4;
+      if (c->ipv6cp.state == PPPOE_NCP_OPENED)
+        protocols |= PPPOE_CLIENT_IP6;
+    }
+  if (c->network.protocols & ~protocols)
+    return -1;
+  if (!protocols || protocols == c->network.protocols)
+    return 0;
+
+  ip4_address_t local4, peer4;
+  ip6_address_t local6 = { 0 };
+  clib_memcpy_fast (&local4, c->ipcp.local, 4);
+  clib_memcpy_fast (&peer4, c->ipcp.peer, 4);
+  local6.as_u8[0] = 0xfe;
+  local6.as_u8[1] = 0x80;
+  clib_memcpy_fast (local6.as_u8 + 8, c->ipv6cp.local, 8);
+  vnet_pppoe_add_del_session_args_t a;
+  discovery_session_args (c, &a);
+  return pppoe_client_network_up (&c->network, &a, protocols,
+                                  &local4, &peer4, &local6,
+                                  clib_min (c->lcp.local_mru, c->lcp.peer_mru));
+}
+
 /* Validate every tag before changing state. Retain only tags that RFC 2516
  * requires the client to echo in PADR.
  */
@@ -374,6 +442,12 @@ discovery_rx (vlib_main_t *vm, uword event)
                                  discovery_ppp_send, c);
             }
           discovery_ncp_sync (c);
+          if (discovery_network_sync (c))
+            {
+              discovery_send (vm, c, DISC_PADT);
+              discovery_restart (c);
+              c->deadline = now + 3;
+            }
         }
       goto done;
     }
@@ -466,6 +540,13 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
       f64 now = vlib_time_now (vm);
       pool_foreach (c, clients)
         {
+          if (!vnet_sw_interface_is_api_valid (vnet_get_main (), c->sw_if_index) ||
+              !vnet_sw_interface_is_up (vnet_get_main (), c->sw_if_index))
+            {
+              if (c->state != DISC_WAIT_PADO || c->attempts)
+                discovery_restart (c);
+              continue;
+            }
           if (c->state == DISC_ESTABLISHED)
             {
               pppoe_lcp_tick (&c->lcp, now, discovery_lcp_send, c);
@@ -475,7 +556,10 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
               pppoe_ncp_tick (&c->ipcp, now, discovery_ppp_send, c);
               pppoe_ncp_tick (&c->ipv6cp, now, discovery_ppp_send, c);
               if (c->lcp.state == PPPOE_LCP_FAILED ||
-                  c->auth.state == PPPOE_AUTH_FAILED)
+                  c->auth.state == PPPOE_AUTH_FAILED ||
+                  discovery_network_sync (c) ||
+                  (c->ipcp.state == PPPOE_NCP_FAILED &&
+                   c->ipv6cp.state == PPPOE_NCP_FAILED))
                 {
                   discovery_send (vm, c, DISC_PADT);
                   discovery_restart (c);
@@ -506,6 +590,7 @@ static void
 discovery_remove (discovery_client_t *c)
 {
   vlib_main_t *vm = vlib_get_main ();
+  discovery_network_down (c);
   vlib_worker_thread_barrier_sync (vm);
   pppoe_main.discovery_by_sw_if_index[c->sw_if_index] = ~0;
   vlib_worker_thread_barrier_release (vm);
@@ -575,20 +660,31 @@ discovery_command (vlib_main_t *vm, unformat_input_t *input,
     return clib_error_return (0, "untagged Ethernet interface required");
 
   pppoe_auth_t auth = { 0 };
-  if (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+  u8 default_route = 0;
+  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
     {
-      if (!unformat (input, "username %v password %v", &auth.username,
-                     &auth.secret) ||
-          unformat_check_input (input) != UNFORMAT_END_OF_INPUT ||
-          !vec_len (auth.username) || vec_len (auth.username) > 255 ||
-          !vec_len (auth.secret) || vec_len (auth.secret) > 255)
+      if (!auth.username && unformat (input, "username %v", &auth.username))
+        continue;
+      if (!auth.secret && unformat (input, "password %v", &auth.secret))
+        continue;
+      if (!default_route && unformat (input, "default-route"))
         {
-          pppoe_auth_free (&auth);
-          return clib_error_return (0, "expected username and password (1..255 bytes)");
+          default_route = 1;
+          continue;
         }
+      pppoe_auth_free (&auth);
+      return clib_error_return (0, "invalid client options");
+    }
+  if (!!vec_len (auth.username) != !!vec_len (auth.secret) ||
+      vec_len (auth.username) > 255 || vec_len (auth.secret) > 255)
+    {
+      pppoe_auth_free (&auth);
+      return clib_error_return (0, "expected username and password (1..255 bytes)");
     }
 
   pool_get_zero (clients, c);
+  c->network.sw_if_index = ~0;
+  c->network.default_route = default_route;
   c->auth = auth;
   c->lcp.auth_supported = !!vec_len (auth.username);
   c->sw_if_index = sw_if_index;
@@ -609,7 +705,7 @@ discovery_command (vlib_main_t *vm, unformat_input_t *input,
 
 VLIB_CLI_COMMAND (pppoe_client_discovery_command, static) = {
   .path = "pppoe client discovery",
-  .short_help = "pppoe client discovery start|stop interface <if> [username <user> password <secret>]",
+  .short_help = "pppoe client discovery start|stop interface <if> [username <user> password <secret>] [default-route]",
   .function = discovery_command,
 };
 
@@ -620,7 +716,8 @@ show_discovery (vlib_main_t *vm, unformat_input_t *input,
   discovery_client_t *c;
   const char *states[] = { "PADI", "PADR", "PADS (PPP pending)" };
   pool_foreach (c, clients)
-    vlib_cli_output (vm, "%U state %s peer %U session-id %u lcp %U auth %U ipcp %U ipv6cp %U",
+    {
+      vlib_cli_output (vm, "%U state %s peer %U session-id %u lcp %U auth %U ipcp %U ipv6cp %U",
                      format_vnet_sw_if_index_name, vnet_get_main (),
                      c->sw_if_index, states[c->state],
                      format_ethernet_address, c->peer, c->session_id,
@@ -628,6 +725,14 @@ show_discovery (vlib_main_t *vm, unformat_input_t *input,
                      format_pppoe_auth_state, &c->auth,
                      format_pppoe_ncp_state, &c->ipcp,
                      format_pppoe_ncp_state, &c->ipv6cp);
+      if (c->network.sw_if_index != ~0)
+        vlib_cli_output (vm, "  network-interface %U ip4 %s ip6 %s default-route %s",
+                         format_vnet_sw_if_index_name, vnet_get_main (),
+                         c->network.sw_if_index,
+                         c->network.protocols & PPPOE_CLIENT_IP4 ? "up" : "down",
+                         c->network.protocols & PPPOE_CLIENT_IP6 ? "up" : "down",
+                         c->network.default_route ? "yes" : "no");
+    }
   return 0;
 }
 

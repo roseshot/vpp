@@ -19,6 +19,7 @@
 #include <pppoe/pppoe.h>
 #include <vnet/adj/adj_midchain.h>
 #include <vnet/adj/adj_mcast.h>
+#include <vnet/ip/ip6_link.h>
 
 #include <vppinfra/hash.h>
 #include <vppinfra/bihash_template.c>
@@ -26,6 +27,7 @@
 pppoe_main_t pppoe_main;
 
 static fib_source_t pppoe_fib_src;
+static fib_source_t pppoe_client_fib_src;
 
 u8 *
 format_pppoe_session (u8 * s, va_list * args)
@@ -56,7 +58,9 @@ static u8 *
 format_pppoe_name (u8 * s, va_list * args)
 {
   u32 dev_instance = va_arg (*args, u32);
-  return format (s, "pppoe_session%d", dev_instance);
+  pppoe_session_t *t = pool_elt_at_index (pppoe_main.sessions, dev_instance);
+  return format (s, t->is_managed ? "pppoe_client%d" : "pppoe_session%d",
+                 dev_instance);
 }
 
 static clib_error_t *
@@ -238,6 +242,16 @@ pppoe_update_adj (vnet_main_t * vnm, u32 sw_if_index, adj_index_t ai)
       break;
     }
 
+  if (t->is_managed &&
+      !((adj->ia_link == VNET_LINK_IP4 &&
+         (t->client_protocols & PPPOE_CLIENT_IP4)) ||
+        (adj->ia_link == VNET_LINK_IP6 &&
+         (t->client_protocols & PPPOE_CLIENT_IP6))))
+    {
+      adj_nbr_midchain_unstack (ai);
+      return;
+    }
+
   interface_tx_dpo_add_or_lock (vnet_link_to_dpo_proto (adj->ia_link),
 				t->encap_if_index, &dpo);
 
@@ -317,15 +331,21 @@ pppoe_add_del_session_locked (vnet_pppoe_add_del_session_args_t *a,
       a->encap_if_index = result.fields.sw_if_index;
     }
 
-  if (!vnet_sw_interface_is_api_valid (vnm, a->encap_if_index))
-    return VNET_API_ERROR_INVALID_SW_IF_INDEX;
+  /* Managed deletion must also work from the access-interface delete callback. */
+  hi = 0;
+  if (a->is_add || !a->is_managed)
+    {
+      if (!vnet_sw_interface_is_api_valid (vnm, a->encap_if_index))
+        return VNET_API_ERROR_INVALID_SW_IF_INDEX;
+      si = vnet_get_sw_interface (vnm, a->encap_if_index);
+      hi = vnet_get_sup_hw_interface (vnm, a->encap_if_index);
+      if (a->is_add &&
+          pppoe_client_discovery_enabled (a->encap_if_index) !=
+            !!a->is_managed)
+        return VNET_API_ERROR_INVALID_VALUE;
+    }
 
-  if (a->is_add && pppoe_client_discovery_enabled (a->encap_if_index))
-    return VNET_API_ERROR_INVALID_VALUE;
-
-  si = vnet_get_sw_interface (vnm, a->encap_if_index);
-  hi = vnet_get_sup_hw_interface (vnm, a->encap_if_index);
-  if (a->is_client &&
+  if (a->is_client && hi &&
       (si->type != VNET_SW_INTERFACE_TYPE_HARDWARE ||
        hi->hw_class_index != ethernet_hw_interface_class.index ||
        vec_len (hi->hw_address) != 6 || !a->session_id ||
@@ -372,6 +392,8 @@ pppoe_add_del_session_locked (vnet_pppoe_add_del_session_args_t *a,
 
       clib_memcpy (t->local_mac, hi->hw_address, 6);
       t->is_client = a->is_client;
+      t->is_managed = a->is_managed;
+      t->client_mru = a->client_mru;
 
       /* copy from arg structure */
 #define _(x) t->x = a->x;
@@ -381,7 +403,7 @@ pppoe_add_del_session_locked (vnet_pppoe_add_del_session_args_t *a,
       clib_memcpy (t->client_mac, a->client_mac, 6);
 
       vnet_hw_interface_t *hi;
-      if (vec_len (pem->free_pppoe_session_hw_if_indices) > 0)
+      if (!a->is_managed && vec_len (pem->free_pppoe_session_hw_if_indices) > 0)
 	{
 	  vnet_interface_main_t *im = &vnm->interface_main;
 	  hw_if_index = pem->free_pppoe_session_hw_if_indices
@@ -455,15 +477,17 @@ pppoe_add_del_session_locked (vnet_pppoe_add_del_session_args_t *a,
 
       t = pool_elt_at_index (pem->sessions, result.fields.session_index);
       sw_if_index = t->sw_if_index;
+      if (t->is_managed != a->is_managed)
+        return VNET_API_ERROR_INVALID_VALUE;
 
       vnet_reset_interface_l3_output_node (vnm->vlib_main, sw_if_index);
       vnet_sw_interface_set_flags (vnm, t->sw_if_index, 0 /* down */ );
-      vnet_sw_interface_t *si = vnet_get_sw_interface (vnm, t->sw_if_index);
-      si->flags |= VNET_SW_INTERFACE_FLAG_HIDDEN;
-
-      vec_add1 (pem->free_pppoe_session_hw_if_indices, t->hw_if_index);
-
-      pem->session_index_by_sw_if_index[t->sw_if_index] = ~0;
+      if (!t->is_managed)
+        {
+          vnet_sw_interface_t *si = vnet_get_sw_interface (vnm, sw_if_index);
+          si->flags |= VNET_SW_INTERFACE_FLAG_HIDDEN;
+          vec_add1 (pem->free_pppoe_session_hw_if_indices, t->hw_if_index);
+        }
 
       if (a->is_client)
         {
@@ -487,6 +511,12 @@ pppoe_add_del_session_locked (vnet_pppoe_add_del_session_args_t *a,
 				   sw_if_index, ~0, 1,
 				   FIB_ROUTE_PATH_FLAG_NONE);
 
+      /* Managed interfaces are removed rather than recycled with stale FIB
+       * or feature configuration. Keep the mapping valid during callbacks.
+       */
+      if (t->is_managed)
+        vnet_delete_hw_interface (vnm, t->hw_if_index);
+      pem->session_index_by_sw_if_index[sw_if_index] = ~0;
       pool_put (pem->sessions, t);
     }
 
@@ -506,6 +536,161 @@ vnet_pppoe_add_del_session (vnet_pppoe_add_del_session_args_t *a,
   ASSERT (vlib_get_thread_index () == 0);
   vlib_worker_thread_barrier_sync (vm);
   rv = pppoe_add_del_session_locked (a, sw_if_indexp);
+  vlib_worker_thread_barrier_release (vm);
+  return rv;
+}
+
+/* Restack existing neighbour adjacencies when another NCP opens. */
+static adj_walk_rc_t
+pppoe_client_restack (adj_index_t ai, void *ctx)
+{
+  pppoe_session_t *t = ctx;
+  ip_adjacency_t *adj = adj_get (ai);
+  if (adj->lookup_next_index == IP_LOOKUP_NEXT_MIDCHAIN)
+    {
+      dpo_id_t dpo = DPO_INVALID;
+      if ((adj->ia_link == VNET_LINK_IP4 &&
+           (t->client_protocols & PPPOE_CLIENT_IP4)) ||
+          (adj->ia_link == VNET_LINK_IP6 &&
+           (t->client_protocols & PPPOE_CLIENT_IP6)))
+        {
+          interface_tx_dpo_add_or_lock (
+            vnet_link_to_dpo_proto (adj->ia_link), t->encap_if_index, &dpo);
+          adj_nbr_midchain_stack (ai, &dpo);
+          dpo_reset (&dpo);
+        }
+      else
+        adj_nbr_midchain_unstack (ai);
+    }
+  return ADJ_WALK_RC_CONTINUE;
+}
+
+/* A distinct, low-priority source owns only routes created by this client. */
+static void
+pppoe_client_route (u32 fib_index, u32 sw_if_index, fib_protocol_t proto,
+                    const ip4_address_t *peer, int add)
+{
+  fib_prefix_t pfx = { .fp_proto = proto };
+  ip46_address_t nh = { 0 };
+  if (peer)
+    {
+      pfx.fp_len = 32;
+      pfx.fp_addr.ip4 = *peer;
+    }
+  if (add)
+    fib_table_entry_path_add (fib_index, &pfx, pppoe_client_fib_src,
+                              FIB_ENTRY_FLAG_NONE, fib_proto_to_dpo (proto),
+                              &nh, sw_if_index, ~0, 1, 0,
+                              FIB_ROUTE_PATH_FLAG_NONE);
+  else
+    fib_table_entry_path_remove (fib_index, &pfx, pppoe_client_fib_src,
+                                 fib_proto_to_dpo (proto), &nh, sw_if_index,
+                                 ~0, 1, FIB_ROUTE_PATH_FLAG_NONE);
+}
+
+void
+pppoe_client_network_down (pppoe_client_network_t *net,
+                           vnet_pppoe_add_del_session_args_t *a)
+{
+  if (net->sw_if_index == ~0)
+    return;
+  vlib_main_t *vm = vlib_get_main ();
+  u32 sw = net->sw_if_index;
+  vlib_worker_thread_barrier_sync (vm);
+  if (net->protocols & PPPOE_CLIENT_IP4)
+    {
+      if (net->default_route)
+        pppoe_client_route (net->fib4, sw, FIB_PROTOCOL_IP4, 0, 0);
+      if (net->peer4.as_u32)
+        pppoe_client_route (net->fib4, sw, FIB_PROTOCOL_IP4, &net->peer4, 0);
+      vnet_error_report (ip4_add_del_interface_address (vm, sw, &net->local4, 32, 1));
+      fib_table_unlock (net->fib4, FIB_PROTOCOL_IP4, pppoe_client_fib_src);
+    }
+  if (net->protocols & PPPOE_CLIENT_IP6)
+    {
+      if (net->default_route)
+        pppoe_client_route (net->fib6, sw, FIB_PROTOCOL_IP6, 0, 0);
+      ip6_link_disable (sw);
+      fib_table_unlock (net->fib6, FIB_PROTOCOL_IP6, pppoe_client_fib_src);
+    }
+
+  a->is_add = 0;
+  int rv = pppoe_add_del_session_locked (a, 0);
+  if (rv)
+    clib_warning ("PPPoE managed session deletion failed: %d", rv);
+  net->sw_if_index = ~0;
+  net->protocols = 0;
+  vlib_worker_thread_barrier_release (vm);
+}
+
+int
+pppoe_client_network_up (pppoe_client_network_t *net,
+                         vnet_pppoe_add_del_session_args_t *a,
+                         u8 protocols, const ip4_address_t *local4,
+                         const ip4_address_t *peer4,
+                         const ip6_address_t *local6, u16 mtu)
+{
+  vlib_main_t *vm = vlib_get_main ();
+  vnet_main_t *vnm = vnet_get_main ();
+  int rv = 0;
+  u8 added = protocols & ~net->protocols;
+  if (!added)
+    return 0;
+
+  vlib_worker_thread_barrier_sync (vm);
+  if (net->sw_if_index == ~0)
+    {
+      a->is_add = 1;
+      rv = pppoe_add_del_session_locked (a, &net->sw_if_index);
+      if (rv)
+        goto done;
+      vnet_sw_interface_set_mtu (vnm, net->sw_if_index, mtu);
+    }
+
+  u32 sw = net->sw_if_index;
+  pppoe_session_t *t = pool_elt_at_index (
+    pppoe_main.sessions, pppoe_main.session_index_by_sw_if_index[sw]);
+
+  if (added & PPPOE_CLIENT_IP4)
+    {
+      net->local4 = *local4;
+      net->peer4 = *peer4;
+      net->fib4 = fib_table_get_index_for_sw_if_index (FIB_PROTOCOL_IP4, sw);
+      clib_error_t *error = ip4_add_del_interface_address (vm, sw, &net->local4, 32, 0);
+      if (error)
+        {
+          clib_error_report (error);
+          rv = VNET_API_ERROR_INVALID_VALUE;
+          goto done;
+        }
+      fib_table_lock (net->fib4, FIB_PROTOCOL_IP4, pppoe_client_fib_src);
+      net->protocols |= PPPOE_CLIENT_IP4;
+      t->client_protocols = net->protocols;
+      if (net->peer4.as_u32)
+        pppoe_client_route (net->fib4, sw, FIB_PROTOCOL_IP4, &net->peer4, 1);
+      if (net->default_route)
+        pppoe_client_route (net->fib4, sw, FIB_PROTOCOL_IP4, 0, 1);
+      adj_nbr_walk (sw, FIB_PROTOCOL_IP4, pppoe_client_restack, t);
+    }
+
+  if (added & PPPOE_CLIENT_IP6)
+    {
+      net->local6 = *local6;
+      net->fib6 = fib_table_get_index_for_sw_if_index (FIB_PROTOCOL_IP6, sw);
+      rv = ip6_link_enable (sw, &net->local6);
+      if (rv)
+        goto done;
+      fib_table_lock (net->fib6, FIB_PROTOCOL_IP6, pppoe_client_fib_src);
+      net->protocols |= PPPOE_CLIENT_IP6;
+      t->client_protocols = net->protocols;
+      if (net->default_route)
+        pppoe_client_route (net->fib6, sw, FIB_PROTOCOL_IP6, 0, 1);
+      adj_nbr_walk (sw, FIB_PROTOCOL_IP6, pppoe_client_restack, t);
+    }
+
+done:
+  if (rv)
+    pppoe_client_network_down (net, a);
   vlib_worker_thread_barrier_release (vm);
   return rv;
 }
@@ -872,6 +1057,9 @@ pppoe_init (vlib_main_t * vm)
 				       FIB_SOURCE_PRIORITY_HI,
 				       FIB_SOURCE_BH_API);
 
+  pppoe_client_fib_src = fib_source_allocate ("pppoe-client",
+                                              FIB_SOURCE_PRIORITY_LOW,
+                                              FIB_SOURCE_BH_API);
   return 0;
 }
 
