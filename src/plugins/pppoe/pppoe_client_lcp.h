@@ -29,6 +29,8 @@ typedef struct
   u8 local_acked;
   u8 peer_acked;
   u8 request_sent;
+  u8 auth_supported;
+  u16 peer_auth;
   u16 local_mru;
   u16 peer_mru;
   u32 peer_magic;

@@ -3,6 +3,7 @@
 
 #include <pppoe/pppoe.h>
 #include <pppoe/pppoe_client_lcp.h>
+#include <pppoe/pppoe_client_auth.h>
 #include <vppinfra/atomics.h>
 
 enum
@@ -48,6 +49,7 @@ typedef struct
   f64 deadline;
   u8 *padr_tags;
   pppoe_lcp_t lcp;
+  pppoe_auth_t auth;
 } discovery_client_t;
 
 /* Only thread 0 touches the pool and protocol state. Workers only consult
@@ -92,6 +94,7 @@ discovery_restart (discovery_client_t *c)
   vec_free (c->padr_tags);
   c->state = DISC_WAIT_PADO;
   c->lcp.state = PPPOE_LCP_DOWN;
+  pppoe_auth_reset (&c->auth);
   c->session_id = 0;
   c->attempts = 0;
   c->deadline = 0;
@@ -158,7 +161,7 @@ done:
  * forwarding adjacency. No session is published during LCP negotiation.
  */
 static int
-discovery_lcp_send (void *ctx, const u8 *data, u16 len)
+discovery_ppp_send (void *ctx, u16 protocol, const u8 *data, u16 len)
 {
   discovery_client_t *c = ctx;
   vlib_main_t *vm = vlib_get_main ();
@@ -186,13 +189,31 @@ discovery_lcp_send (void *ctx, const u8 *data, u16 len)
   ph->code = 0;
   ph->session_id = clib_host_to_net_u16 (c->session_id);
   ph->length = clib_host_to_net_u16 (len + 2);
-  ph->ppp_proto = clib_host_to_net_u16 (PPPOE_LCP_PROTOCOL);
+  ph->ppp_proto = clib_host_to_net_u16 (protocol);
   clib_memcpy_fast (ph + 1, data, len);
   vlib_frame_t *f = vnet_get_frame_to_sw_interface (vnm, c->sw_if_index);
   ((u32 *) vlib_frame_vector_args (f))[0] = bi;
   f->n_vectors = 1;
   vnet_put_frame_to_sw_interface (vnm, c->sw_if_index, f);
   return 1;
+}
+
+static int
+discovery_lcp_send (void *ctx, const u8 *data, u16 len)
+{
+  return discovery_ppp_send (ctx, PPPOE_LCP_PROTOCOL, data, len);
+}
+
+static void
+discovery_auth_sync (discovery_client_t *c, f64 now)
+{
+  if (c->lcp.state != PPPOE_LCP_OPENED)
+    {
+      if (c->auth.state != PPPOE_AUTH_DOWN)
+        pppoe_auth_reset (&c->auth);
+    }
+  else if (c->auth.state == PPPOE_AUTH_DOWN)
+    pppoe_auth_start (&c->auth, c->lcp.peer_auth, now);
 }
 
 /* Validate every tag before changing state. Retain only tags that RFC 2516
@@ -301,9 +322,19 @@ discovery_rx (vlib_main_t *vm, uword event)
           !clib_memcmp (eth->src_address, c->peer, 6))
         {
           const u8 *payload = (const u8 *) (ph + 1);
-          if (payload[0] == 0xc0 && payload[1] == 0x21)
-            pppoe_lcp_input (&c->lcp, payload + 2, len - 2,
-                             vlib_time_now (vm), discovery_lcp_send, c);
+          u16 protocol = ((u16) payload[0] << 8) | payload[1];
+          f64 now = vlib_time_now (vm);
+          if (protocol == PPPOE_LCP_PROTOCOL)
+            {
+              pppoe_lcp_input (&c->lcp, payload + 2, len - 2, now,
+                               discovery_lcp_send, c);
+              discovery_auth_sync (c, now);
+            }
+          else if (c->lcp.state == PPPOE_LCP_OPENED &&
+                   (protocol == PPPOE_PAP_PROTOCOL ||
+                    protocol == PPPOE_CHAP_PROTOCOL))
+            pppoe_auth_input (&c->auth, protocol, payload + 2, len - 2,
+                               now, discovery_ppp_send, c);
         }
       goto done;
     }
@@ -399,7 +430,10 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
           if (c->state == DISC_ESTABLISHED)
             {
               pppoe_lcp_tick (&c->lcp, now, discovery_lcp_send, c);
-              if (c->lcp.state == PPPOE_LCP_FAILED)
+              discovery_auth_sync (c, now);
+              pppoe_auth_tick (&c->auth, now, discovery_ppp_send, c);
+              if (c->lcp.state == PPPOE_LCP_FAILED ||
+                  c->auth.state == PPPOE_AUTH_FAILED)
                 {
                   discovery_send (vm, c, DISC_PADT);
                   discovery_restart (c);
@@ -434,6 +468,7 @@ discovery_remove (discovery_client_t *c)
   pppoe_main.discovery_by_sw_if_index[c->sw_if_index] = ~0;
   vlib_worker_thread_barrier_release (vm);
   vec_free (c->padr_tags);
+  pppoe_auth_free (&c->auth);
   pool_put (clients, c);
 }
 
@@ -473,6 +508,8 @@ discovery_command (vlib_main_t *vm, unformat_input_t *input,
   c = discovery_find (sw_if_index);
   if (!start)
     {
+      if (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+        return clib_error_return (0, "unexpected stop options");
       if (!c)
         return clib_error_return (0, "discovery is not configured");
       if (c->state == DISC_ESTABLISHED)
@@ -495,7 +532,23 @@ discovery_command (vlib_main_t *vm, unformat_input_t *input,
       vec_len (hw->hw_address) != 6)
     return clib_error_return (0, "untagged Ethernet interface required");
 
+  pppoe_auth_t auth = { 0 };
+  if (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    {
+      if (!unformat (input, "username %v password %v", &auth.username,
+                     &auth.secret) ||
+          unformat_check_input (input) != UNFORMAT_END_OF_INPUT ||
+          !vec_len (auth.username) || vec_len (auth.username) > 255 ||
+          !vec_len (auth.secret) || vec_len (auth.secret) > 255)
+        {
+          pppoe_auth_free (&auth);
+          return clib_error_return (0, "expected username and password (1..255 bytes)");
+        }
+    }
+
   pool_get_zero (clients, c);
+  c->auth = auth;
+  c->lcp.auth_supported = !!vec_len (auth.username);
   c->sw_if_index = sw_if_index;
   clib_memcpy_fast (c->local, hw->hw_address, 6);
   discovery_restart (c);
@@ -514,7 +567,7 @@ discovery_command (vlib_main_t *vm, unformat_input_t *input,
 
 VLIB_CLI_COMMAND (pppoe_client_discovery_command, static) = {
   .path = "pppoe client discovery",
-  .short_help = "pppoe client discovery start|stop interface <if>",
+  .short_help = "pppoe client discovery start|stop interface <if> [username <user> password <secret>]",
   .function = discovery_command,
 };
 
@@ -525,11 +578,12 @@ show_discovery (vlib_main_t *vm, unformat_input_t *input,
   discovery_client_t *c;
   const char *states[] = { "PADI", "PADR", "PADS (PPP pending)" };
   pool_foreach (c, clients)
-    vlib_cli_output (vm, "%U state %s peer %U session-id %u lcp %U",
+    vlib_cli_output (vm, "%U state %s peer %U session-id %u lcp %U auth %U",
                      format_vnet_sw_if_index_name, vnet_get_main (),
                      c->sw_if_index, states[c->state],
                      format_ethernet_address, c->peer, c->session_id,
-                     format_pppoe_lcp_state, &c->lcp);
+                     format_pppoe_lcp_state, &c->lcp,
+                     format_pppoe_auth_state, &c->auth);
   return 0;
 }
 

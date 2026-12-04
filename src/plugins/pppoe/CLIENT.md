@@ -36,12 +36,11 @@ Discovery input is handed to the main thread with a bounded pending-buffer
 count. PADS starts the native LCP negotiation subset (RFC 1661). LCP requires
 an exact Configure-Ack of our request and acknowledgement of the peer's
 request; it supports MRU, peer Magic-Number, Nak/Reject, bounded retries,
-Terminate-Request and passive Echo-Reply. Authentication options are rejected
-until PAP/CHAP are implemented. Neither PADS nor LCP Opened authorizes IP
+Terminate-Request and passive Echo-Reply. PAP and CHAP-MD5 can be negotiated when credentials are configured. Neither PADS nor LCP Opened authorizes IP
 forwarding; NCP is still missing. Do not combine the discovery command with a
 manually provisioned session on the same access interface.
 
-Next increments: complete LCP event coverage and PAP/CHAP; IPCP/IPv6CP,
+Next increments: complete LCP/auth event coverage; IPCP/IPv6CP,
 address/route lifecycle and
 negotiated MRU; reconnect, keepalive, API and integration tests. New protocol
 code should be written from RFCs using VPP pools, vectors and timers, without
@@ -51,3 +50,17 @@ Session publication/removal uses a worker barrier. Discovery handoff carries
 an interface generation so queued events cannot target a replacement client.
 The receive parser validates contiguous headers and advertised payload lengths.
 Chained-buffer padding handling and performance still require testing.
+
+For lab authentication only:
+
+```
+pppoe client discovery start interface <ethernet-if> username <user> password <secret>
+```
+
+The username/password are not included in show output. CLI input may be
+recorded by the CLI transport/history or trace; PAP also sends a cleartext
+password on the PPP link. Do not use production credentials through this
+experimental CLI; a secure configuration interface is required.
+CHAP-MD5 uses VNET's existing raw hash API and fails closed if no MD5 engine
+is registered. The plugin adds no OpenSSL link dependency. Authentication
+completion still does not install addresses, routes or IP forwarding.

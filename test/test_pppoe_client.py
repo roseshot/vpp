@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import hashlib
 import struct
 import time
 import unittest
@@ -82,12 +83,26 @@ class TestPPPoEClient(VppTestCase):
         raise AssertionError(f"missing discovery tag {wanted:#x}")
 
     def test_native_discovery(self):
-        """PADI/PADO/PADR/PADS with Host-Uniq and AC-Cookie echo"""
+        """Discovery and LCP without authentication"""
+        self.native_discovery()
+
+    def test_native_pap(self):
+        """Discovery, LCP and PAP authentication"""
+        self.native_discovery(0xC023)
+
+    def test_native_chap(self):
+        """Discovery, LCP and CHAP-MD5 (requires a VNET MD5 engine)"""
+        self.native_discovery(0xC223)
+
+    def native_discovery(self, auth=0):
         self.create_pg_interfaces(range(1))
         wan = self.pg0
         wan.admin_up()
         self.pg_enable_capture(self.pg_interfaces)
-        self.vapi.cli(f"pppoe client discovery start interface {wan.name}")
+        start = f"pppoe client discovery start interface {wan.name}"
+        if auth:
+            start += " username test-user password test-secret"
+        self.vapi.cli(start)
         try:
             padi = wan.get_capture(1, timeout=2)[0]
             self.assertEqual(padi[PPPoED].code, 0x09)
@@ -138,23 +153,62 @@ class TestPPPoEClient(VppTestCase):
             state = self.vapi.cli("show pppoe client discovery")
             self.assertNotIn("lcp Opened", state)
             peer_options = b"\x01\x04\x05\xd4"
+            if auth == 0xC023:
+                peer_options += b"\x03\x04\xc0\x23"
+            elif auth == 0xC223:
+                peer_options += b"\x03\x05\xc2\x23\x05"
             ack = self.send_and_expect(
                 wan, [control(1, 101, peer_options)], wan
             )[0]
             self.assertEqual(
-                bytes(ack[PPPoE].payload)[:10],
-                b"\xc0\x21\x02\x65\x00\x08" + peer_options,
+                bytes(ack[PPPoE].payload)[:6 + len(peer_options)],
+                b"\xc0\x21" + struct.pack("!BBH", 2, 101, 4 + len(peer_options))
+                + peer_options,
             )
-            self.pg_send(wan, [control(2, local_id, options)])
+            local_ack = control(2, local_id, options)
+            def auth_packet(code, ident, body=b""):
+                return (
+                    Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8864)
+                    / PPPoE(sessionid=77)
+                    / PPP(proto=auth)
+                    / Raw(struct.pack("!BBH", code, ident, 4 + len(body)) + body)
+                )
+            if auth == 0xC023:
+                request = self.send_and_expect(wan, [local_ack], wan)[0]
+                payload = bytes(request[PPPoE].payload)
+                self.assertEqual(payload[:3], b"\xc0\x23\x01")
+                self.assertEqual(
+                    payload[6:28], b"\x09test-user\x0btest-secret"
+                )
+                self.pg_send(wan, [auth_packet(2, payload[3], b"\x00")])
+            elif auth == 0xC223:
+                self.pg_send(wan, [local_ack])
+                challenge = b"test-challenge"
+                ident = 13
+                request = auth_packet(
+                    1, ident, bytes([len(challenge)]) + challenge + b"ac"
+                )
+                reply = self.send_and_expect(wan, [request], wan)[0]
+                payload = bytes(reply[PPPoE].payload)
+                digest = hashlib.md5(
+                    bytes([ident]) + b"test-secret" + challenge
+                ).digest()
+                self.assertEqual(payload[:4], b"\xc2\x23\x02\x0d")
+                self.assertEqual(payload[6:23], b"\x10" + digest)
+                self.assertEqual(payload[23:32], b"test-user")
+                self.pg_send(wan, [auth_packet(3, ident, b"OK")])
+            else:
+                self.pg_send(wan, [local_ack])
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
                 state = self.vapi.cli("show pppoe client discovery")
-                if "lcp Opened" in state:
+                if "lcp Opened" in state and "auth Complete" in state:
                     break
                 time.sleep(0.05)
             self.assertIn("PADS (PPP pending)", state)
             self.assertIn("session-id 77", state)
             self.assertIn("lcp Opened", state)
+            self.assertIn("auth Complete", state)
             self.assertNotIn("client-mode", self.vapi.cli("show pppoe session"))
         finally:
             self.vapi.cli(f"pppoe client discovery stop interface {wan.name}")

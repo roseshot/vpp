@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Independently implemented RFC 1661 negotiation subset, not a pppd port. */
 #include <pppoe/pppoe_client_lcp.h>
+#include <pppoe/pppoe_client_auth.h>
+#include <vppinfra/string.h>
 #include <vppinfra/byte_order.h>
 #include <vppinfra/vec.h>
 
@@ -18,6 +20,7 @@ enum
   LCP_ECHO_REPLY = 10,
   LCP_DISCARD_REQ = 11,
   LCP_OPT_MRU = 1,
+  LCP_OPT_AUTH = 3,
   LCP_OPT_MAGIC = 5,
   LCP_MIN_MRU = 128,
   LCP_MAX_REQUESTS = 10,
@@ -72,8 +75,10 @@ void
 pppoe_lcp_start (pppoe_lcp_t *lcp)
 {
   u8 id = lcp->id + 1;
+  u8 auth_supported = lcp->auth_supported;
   clib_memset (lcp, 0, sizeof (*lcp));
   lcp->id = id;
+  lcp->auth_supported = auth_supported;
   lcp->state = PPPOE_LCP_REQ_SENT;
   lcp->local_mru = PPPOE_LCP_MRU;
   lcp->peer_mru = PPPOE_LCP_MRU;
@@ -106,14 +111,15 @@ pppoe_lcp_tick (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
 }
 
 /* Validate complete option TLVs before sending any response. Reject options
- * we cannot support yet, notably authentication and header compression.
+ * we do not support, notably compression and non-PAP/CHAP-MD5 auth.
  */
 static void
 lcp_peer_request (pppoe_lcp_t *lcp, u8 id, const u8 *data, u16 len,
                   f64 now, pppoe_lcp_send_fn send, void *ctx)
 {
   u8 *reject = 0, *nak = 0;
-  u8 have_mru = 0, have_magic = 0;
+  u8 have_mru = 0, have_magic = 0, have_auth = 0;
+  u16 auth = 0;
   u16 peer_mru = PPPOE_LCP_MRU;
   u32 magic = 0;
   const u8 *p = data;
@@ -134,6 +140,14 @@ lcp_peer_request (pppoe_lcp_t *lcp, u8 id, const u8 *data, u16 len,
                             PPPOE_LCP_MRU & 0xff };
               vec_add (nak, opt, sizeof (opt));
             }
+        }
+      else if (p[0] == LCP_OPT_AUTH && lcp->auth_supported && !have_auth &&
+               ((n == 4 && lcp_u16 (p + 2) == PPPOE_PAP_PROTOCOL) ||
+                (n == 5 && lcp_u16 (p + 2) == PPPOE_CHAP_PROTOCOL &&
+                 p[4] == 5)))
+        {
+          have_auth = 1;
+          auth = lcp_u16 (p + 2);
         }
       else if (p[0] == LCP_OPT_MAGIC && n == 6 && !have_magic)
         {
@@ -157,6 +171,7 @@ lcp_peer_request (pppoe_lcp_t *lcp, u8 id, const u8 *data, u16 len,
     {
       lcp->peer_mru = peer_mru;
       lcp->peer_magic = magic;
+      lcp->peer_auth = auth;
       lcp->peer_acked = 1;
     }
   if (!lcp->local_acked && !lcp->request_sent)
