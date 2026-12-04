@@ -11,15 +11,15 @@
 /* The negotiation subset of RFC 1661: both directions must be acknowledged
  * independently. The enclosing discovery process owns state and timers.
  */
-typedef enum
-{
-  PPPOE_LCP_DOWN,
-  PPPOE_LCP_REQ_SENT,
-  PPPOE_LCP_ACK_RCVD,
-  PPPOE_LCP_ACK_SENT,
-  PPPOE_LCP_OPENED,
-  PPPOE_LCP_FAILED,
-} pppoe_lcp_state_t;
+#include <pppoe/pppoe_client_fsm.h>
+
+typedef pppoe_fsm_state_t pppoe_lcp_state_t;
+#define PPPOE_LCP_DOWN PPPOE_FSM_DOWN
+#define PPPOE_LCP_REQ_SENT PPPOE_FSM_REQ_SENT
+#define PPPOE_LCP_ACK_RCVD PPPOE_FSM_ACK_RCVD
+#define PPPOE_LCP_ACK_SENT PPPOE_FSM_ACK_SENT
+#define PPPOE_LCP_OPENED PPPOE_FSM_OPENED
+#define PPPOE_LCP_FAILED PPPOE_FSM_FAILED
 
 typedef struct
 {
