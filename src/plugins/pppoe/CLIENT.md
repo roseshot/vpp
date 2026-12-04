@@ -66,7 +66,7 @@ peer MAC and dial selection mode.
 Discovery input is handed to the main thread with a bounded pending-buffer
 count. PADS starts the native LCP negotiation subset (RFC 1661). LCP requires
 an exact Configure-Ack of our request and acknowledgement of the peer's
-request; it supports MRU, peer Magic-Number, Nak/Reject, bounded retries,
+request; it supports MRU, bidirectional Magic-Number, Nak/Reject, bounded retries,
 Terminate-Request and Echo-Request/Reply with configurable failure detection. PAP and CHAP-MD5 can be negotiated when credentials are configured. Neither PADS nor LCP Opened authorizes IP
 forwarding. IPCP and IPv6CP negotiate independently after authentication,
 and publish the negotiated network-layer configuration on a managed PPPoE
@@ -82,6 +82,20 @@ rejected packet bounded by the negotiated peer MRU and a separate
 Code-Reject identifier. Initial authentication and an in-service CHAP
 rechallenge are distinct: a pending rechallenge does not withdraw NCP
 state or forwarding; a failed or timed-out rechallenge tears down the link.
+
+LCP requests a nonzero Magic-Number (RFC 2516 section 7 and RFC 1661
+section 6.4), using VPP's random helper with a per-client seed mixed from
+CPU time, process identity and client identity. It Naks zero or colliding
+peer Magic-Numbers and uses the negotiated values in Echo packets.
+Configure-Nak and Configure-Reject are validated before applying changes;
+rejects must match the ordered subset of the last request. Rejecting MRU
+or Magic-Number disables that option, retaining the PPPoE 1492 cap and
+zero local magic when not negotiated. Unsupported peer authentication
+protocols receive a CHAP-MD5 suggestion when credentials are configured.
+After five consecutive Configure-Naks, unacceptable peer options are
+rejected; persistent Magic-Number collisions fail the link rather than
+rejecting an option we also request. Max-Failure currently uses the RFC
+default; making the restart/failure limits configurable remains pending.
 
 LCP termination uses Closing/Stopping and Closed/Stopped transitions.
 The client withdraws network forwarding before local Terminate-Request,

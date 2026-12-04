@@ -342,7 +342,16 @@ class TestPPPoEClient(VppTestCase):
         """Peer close withdraws forwarding and acknowledges retransmissions."""
         self.native_discovery(termination="peer")
 
-    def native_discovery(self, auth=0, probe=False, termination="padt"):
+    def test_lcp_option_fallback(self):
+        """Reject local MRU and Magic options, then negotiate an empty request."""
+        self.native_discovery(lcp_options="reject")
+
+    def test_lcp_option_nak(self):
+        """Negotiate replacement magic, reject invalid replies and bound Naks."""
+        self.native_discovery(lcp_options="nak")
+
+    def native_discovery(self, auth=0, probe=False, termination="padt",
+                         lcp_options="default"):
         self.create_pg_interfaces(range(2))
         wan, lan = self.pg_interfaces
         wan.admin_up()
@@ -431,11 +440,67 @@ class TestPPPoEClient(VppTestCase):
             self.assertEqual(struct.unpack("!H", rejected[4:6])[0], 4 + len(original))
             self.assertEqual(rejected[6:6 + len(original)], original)
 
+            self.assertEqual(options[:4], b"\x01\x04\x05\xd4")
+            self.assertEqual(options[4:6], b"\x05\x06")
+            self.assertEqual(len(options), 10)
+            local_magic = options[6:10]
+            self.assertNotEqual(local_magic, b"\0" * 4)
+
+            if lcp_options == "reject":
+                bad = options[:6] + struct.pack("!I",
+                    struct.unpack("!I", local_magic)[0] ^ 1)
+                self.send_and_assert_no_replies(wan, [control(4, local_id, bad)],
+                                                timeout=0.2)
+                packet = self.send_and_expect(
+                    wan, [control(4, local_id, options)], wan
+                )[0]
+                payload = bytes(packet[PPPoE].payload)
+                self.assertEqual(payload[:3], b"\xc0\x21\x01")
+                self.assertNotEqual(payload[3], local_id)
+                self.assertEqual(payload[4:6], b"\x00\x04")
+                local_id, options, local_magic = payload[3], b"", b"\0" * 4
+            elif lcp_options == "nak":
+                for ident, magic in ((90, b"\0" * 4), (91, local_magic)):
+                    req_opt = b"\x05\x06" + magic
+                    packet = self.send_and_expect(
+                        wan, [control(1, ident, req_opt)], wan
+                    )[0]
+                    payload = bytes(packet[PPPoE].payload)
+                    self.assertEqual(payload[:4], b"\xc0\x21\x03" + bytes([ident]))
+                    self.assertEqual(payload[6:8], b"\x05\x06")
+                    self.assertNotIn(payload[8:12], (magic, local_magic, b"\0" * 4))
+                # Use the last peer Nak suggestion to exercise regeneration.
+                nak = b"\x01\x04\x05\x78\x05\x06" + payload[8:12]
+                packet = self.send_and_expect(
+                    wan, [control(3, local_id, nak)], wan
+                )[0]
+                response = bytes(packet[PPPoE].payload)
+                self.assertEqual(response[:3], b"\xc0\x21\x01")
+                self.assertNotEqual(response[3], local_id)
+                self.assertEqual(response[6:12], nak[:6])
+                self.assertNotIn(response[12:16],
+                                 (nak[6:10], local_magic, b"\0" * 4))
+                local_id, options = response[3], response[6:16]
+                local_magic = options[6:10]
+                # Five consecutive Naks exhaust Max-Failure.
+                bad_mru = b"\x01\x04\xff\xff"
+                for ident in range(92, 96):
+                    packet = self.send_and_expect(
+                        wan, [control(1, ident, bad_mru)], wan
+                    )[0]
+                    payload = bytes(packet[PPPoE].payload)
+                    self.assertEqual(payload[:3],
+                                     b"\xc0\x21" + bytes([3 if ident < 95 else 4]))
+                    if ident == 95:
+                        self.assertEqual(payload[6:10], bad_mru)
+
             # Incorrect identifier must not advance the local FSM.
             self.pg_send(wan, [control(2, (local_id + 1) & 0xff, options)])
             state = self.vapi.cli("show pppoe client")
             self.assertNotIn("lcp Opened", state)
-            peer_options = b"\x01\x04\x05\xd4"
+            peer_magic = struct.pack("!I",
+                (struct.unpack("!I", local_magic)[0] % 0xffffffff) + 1)
+            peer_options = b"\x01\x04\x05\xd4\x05\x06" + peer_magic
             if auth == 0xC023:
                 peer_options += b"\x03\x04\xc0\x23"
             elif auth == 0xC223:
@@ -608,9 +673,9 @@ class TestPPPoEClient(VppTestCase):
                 self.assertEqual(after.network_sw_if_index, row.network_sw_if_index)
 
             # Passive LCP Echo must work after the network phase opens.
-            echo = self.send_and_expect(wan, [control(9, 117, b"\0" * 4)], wan)[0]
+            echo = self.send_and_expect(wan, [control(9, 117, peer_magic)], wan)[0]
             self.assertEqual(bytes(echo[PPPoE].payload)[:10],
-                             b"\xc0\x21\x0a\x75\x00\x08" + b"\0" * 4)
+                             b"\xc0\x21\x0a\x75\x00\x08" + local_magic)
 
             # The negotiated peer host route and shared data plane must
             # support traffic in both directions without a default route.

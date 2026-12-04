@@ -5,6 +5,8 @@
 #include <vppinfra/string.h>
 #include <vppinfra/byte_order.h>
 #include <vppinfra/vec.h>
+#include <vppinfra/random.h>
+#include <vppinfra/time.h>
 
 enum
 {
@@ -31,13 +33,123 @@ lcp_u16 (const u8 *p)
   return ((u16) p[0] << 8) | p[1];
 }
 
-static void
-lcp_request_options (const pppoe_lcp_t *lcp, u8 options[4])
+/* Magic values are stored in wire order; they are not secrets. */
+static u32
+lcp_new_magic (pppoe_lcp_t *lcp, u32 avoid)
 {
-  options[0] = LCP_OPT_MRU;
-  options[1] = 4;
-  options[2] = lcp->local_mru >> 8;
-  options[3] = lcp->local_mru & 0xff;
+  u32 value;
+  do
+    value = clib_host_to_net_u32 (random_u32 (&lcp->magic_seed));
+  while (!value || value == avoid || value == lcp->local_magic ||
+         value == lcp->peer_magic || value == lcp->last_magic_nak);
+  return value;
+}
+
+static u8
+lcp_request_options (const pppoe_lcp_t *lcp, u8 options[10])
+{
+  u8 n = 0;
+  if (lcp->request_mru)
+    {
+      options[n++] = LCP_OPT_MRU;
+      options[n++] = 4;
+      options[n++] = lcp->local_mru >> 8;
+      options[n++] = lcp->local_mru & 0xff;
+    }
+  if (lcp->request_magic)
+    {
+      options[n++] = LCP_OPT_MAGIC;
+      options[n++] = 6;
+      clib_memcpy_fast (options + n, &lcp->local_magic, 4);
+      n += 4;
+    }
+  return n;
+}
+
+/* Validate the entire reply before changing any option. Rejects must
+ * be an exact ordered subset; unsupported appended Nak suggestions
+ * are ignored (RFC 1661 sections 5.3 and 5.4).
+ */
+static int
+lcp_adjust_options (pppoe_lcp_t *lcp, const u8 *data, u16 len, int reject)
+{
+  u8 expected[10];
+  u8 size = lcp_request_options (lcp, expected);
+  u8 offset = 0, mru_enabled = lcp->request_mru;
+  u8 magic_enabled = lcp->request_magic, magic_changed = 0;
+  u16 mru = lcp->local_mru;
+  u32 magic = lcp->local_magic;
+  u8 seen_mru = 0, seen_magic = 0, appended = 0;
+
+  if (!len)
+    return 0;
+  while (len)
+    {
+      if (len < 2 || data[1] < 2 || data[1] > len)
+        return 0;
+      u8 n = data[1], i = offset;
+      while (i < size && expected[i] != data[0])
+        i += expected[i + 1];
+      if (i == size)
+        {
+          for (u8 j = 0; j < size; j += expected[j + 1])
+            if (expected[j] == data[0])
+              return 0;
+          if (reject)
+            return 0;
+          appended = 1;
+        }
+      else
+        {
+          if (appended || n != expected[i + 1] ||
+              (reject && clib_memcmp (data, expected + i, n)))
+            return 0;
+          offset = i + n;
+          if (data[0] == LCP_OPT_MRU)
+            {
+              if (seen_mru++)
+                return 0;
+              if (reject)
+                {
+                  mru_enabled = 0;
+                  mru = PPPOE_LCP_MRU;
+                }
+              else
+                {
+                  mru = lcp_u16 (data + 2);
+                  if (mru < LCP_MIN_MRU || mru > PPPOE_LCP_MRU)
+                    return 0;
+                }
+            }
+          else if (data[0] == LCP_OPT_MAGIC)
+            {
+              if (seen_magic++)
+                return 0;
+              if (reject)
+                magic_enabled = 0;
+              else
+                {
+                  clib_memcpy_fast (&magic, data + 2, 4);
+                  magic_changed = 1;
+                }
+            }
+        }
+      data += n;
+      len -= n;
+    }
+  if (!seen_mru && !seen_magic)
+    return 0;
+  if (!magic_enabled)
+    magic = 0;
+  else if (magic_changed &&
+           (!magic || magic == lcp->local_magic || magic == lcp->peer_magic ||
+            magic == lcp->last_magic_nak))
+    magic = lcp_new_magic (lcp, magic);
+  lcp->local_mru = mru;
+  lcp->local_magic = magic;
+  lcp->request_mru = mru_enabled;
+  lcp->request_magic = magic_enabled;
+  return 1;
 }
 
 static int
@@ -62,6 +174,8 @@ pppoe_lcp_start (pppoe_lcp_t *lcp)
 {
   u8 id = lcp->id + 1;
   u8 auth_supported = lcp->auth_supported;
+  u32 magic_seed = lcp->magic_seed;
+  u64 cycles = clib_cpu_time_now ();
   u32 echo_interval = lcp->echo_interval;
   u32 echo_failures = lcp->echo_failures;
   clib_memset (lcp, 0, sizeof (*lcp));
@@ -72,6 +186,11 @@ pppoe_lcp_start (pppoe_lcp_t *lcp)
   lcp->state = PPPOE_LCP_REQ_SENT;
   lcp->local_mru = PPPOE_LCP_MRU;
   lcp->peer_mru = PPPOE_LCP_MRU;
+  lcp->request_mru = 1;
+  lcp->request_magic = 1;
+  lcp->magic_seed = magic_seed ^ (u32) cycles ^ (u32) (cycles >> 32) ^
+                    (u32) (uword) lcp ^ (u32) random_default_seed ();
+  lcp->local_magic = lcp_new_magic (lcp, 0);
 }
 
 void
@@ -93,7 +212,7 @@ void
 pppoe_lcp_tick (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
                  void *ctx)
 {
-  u8 options[4];
+  u8 options[10];
   if (pppoe_fsm_terminating (lcp->state))
     {
       if (lcp->deadline > now)
@@ -128,8 +247,8 @@ pppoe_lcp_tick (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
           lcp->state = PPPOE_LCP_FAILED;
           return;
         }
-      /* No local Magic-Number was negotiated, so transmit zero. */
-      u8 magic[4] = { 0 };
+      u8 magic[4];
+      clib_memcpy_fast (magic, &lcp->local_magic, sizeof (magic));
       lcp->echo_id++;
       lcp->echo_pending = 1;
       lcp_send_packet (send, ctx, LCP_ECHO_REQ, lcp->echo_id,
@@ -148,9 +267,9 @@ pppoe_lcp_tick (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
   if (pppoe_fsm_local_acked (lcp->state))
     lcp->id++;
   lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_TO_MORE);
-  lcp_request_options (lcp, options);
+  u8 n = lcp_request_options (lcp, options);
   lcp->request_sent = lcp_send_packet (send, ctx, LCP_CONF_REQ, lcp->id,
-                                      options, sizeof (options));
+                                      options, n);
   lcp->attempts++;
   lcp->deadline = now + PPPOE_FSM_RESTART_TIME;
 }
@@ -162,7 +281,9 @@ static void
 lcp_peer_request (pppoe_lcp_t *lcp, u8 id, const u8 *data, u16 len,
                   f64 now, pppoe_lcp_send_fn send, void *ctx)
 {
-  u8 *reject = 0, *nak = 0;
+  u8 *reject = 0, *nak = 0, *unacceptable = 0;
+  u8 magic_collision = 0;
+  u32 suggested_magic = 0;
   u8 have_mru = 0, have_magic = 0, have_auth = 0;
   u16 auth = 0;
   u16 peer_mru = PPPOE_LCP_MRU;
@@ -184,20 +305,36 @@ lcp_peer_request (pppoe_lcp_t *lcp, u8 id, const u8 *data, u16 len,
               u8 opt[4] = { LCP_OPT_MRU, 4, PPPOE_LCP_MRU >> 8,
                             PPPOE_LCP_MRU & 0xff };
               vec_add (nak, opt, sizeof (opt));
+              vec_add (unacceptable, p, n);
             }
         }
-      else if (p[0] == LCP_OPT_AUTH && lcp->auth_supported && !have_auth &&
-               ((n == 4 && lcp_u16 (p + 2) == PPPOE_PAP_PROTOCOL) ||
-                (n == 5 && lcp_u16 (p + 2) == PPPOE_CHAP_PROTOCOL &&
-                 p[4] == 5)))
+      else if (p[0] == LCP_OPT_AUTH && n >= 4 && !have_auth)
         {
           have_auth = 1;
           auth = lcp_u16 (p + 2);
+          if (!lcp->auth_supported)
+            vec_add (reject, p, n);
+          else if (!((n == 4 && auth == PPPOE_PAP_PROTOCOL) ||
+                     (n == 5 && auth == PPPOE_CHAP_PROTOCOL && p[4] == 5)))
+            {
+              u8 opt[5] = { LCP_OPT_AUTH, 5, 0xc2, 0x23, 5 };
+              vec_add (nak, opt, sizeof (opt));
+              vec_add (unacceptable, p, n);
+            }
         }
       else if (p[0] == LCP_OPT_MAGIC && n == 6 && !have_magic)
         {
           have_magic = 1;
           clib_memcpy_fast (&magic, p + 2, sizeof (magic));
+          if (!magic || (lcp->request_magic && magic == lcp->local_magic))
+            {
+              u8 opt[6] = { LCP_OPT_MAGIC, 6 };
+              magic_collision = 1;
+              suggested_magic = lcp_new_magic (lcp, magic);
+              clib_memcpy_fast (opt + 2, &suggested_magic, 4);
+              vec_add (nak, opt, sizeof (opt));
+              vec_add (unacceptable, p, n);
+            }
         }
       else
         vec_add (reject, p, n);
@@ -212,12 +349,32 @@ lcp_peer_request (pppoe_lcp_t *lcp, u8 id, const u8 *data, u16 len,
   if (vec_len (reject))
     lcp_send_packet (send, ctx, LCP_CONF_REJ, id, reject, vec_len (reject));
   else if (vec_len (nak))
-    lcp_send_packet (send, ctx, LCP_CONF_NAK, id, nak, vec_len (nak));
+    {
+      if (lcp->nak_count >= PPPOE_FSM_MAX_FAILURE)
+        {
+          /* Do not reject Magic-Number while requesting it ourselves.
+           * Persistent collisions instead fail the link. */
+          if (magic_collision && lcp->request_magic)
+            {
+              lcp->state = PPPOE_LCP_FAILED;
+              goto done;
+            }
+          lcp_send_packet (send, ctx, LCP_CONF_REJ, id, unacceptable,
+                           vec_len (unacceptable));
+        }
+      else if (lcp_send_packet (send, ctx, LCP_CONF_NAK, id, nak, vec_len (nak)))
+        {
+          lcp->nak_count++;
+          if (magic_collision)
+            lcp->last_magic_nak = suggested_magic;
+        }
+    }
   else if (lcp_send_packet (send, ctx, LCP_CONF_ACK, id, data, len))
     {
       lcp->peer_mru = peer_mru;
       lcp->peer_magic = magic;
       lcp->peer_auth = auth;
+      lcp->nak_count = 0;
       acked = 1;
     }
   lcp->state = pppoe_fsm_event (lcp->state, acked ? PPPOE_FSM_RCR_GOOD :
@@ -228,6 +385,7 @@ lcp_peer_request (pppoe_lcp_t *lcp, u8 id, const u8 *data, u16 len,
 done:
   vec_free (reject);
   vec_free (nak);
+  vec_free (unacceptable);
 }
 
 void
@@ -254,8 +412,8 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
     }
   const u8 *options = data + 4;
   u16 n = plen - 4;
-  u8 expected[4];
-  lcp_request_options (lcp, expected);
+  u8 expected[10];
+  u8 expected_len = lcp_request_options (lcp, expected);
 
   switch (code)
     {
@@ -265,32 +423,21 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
     case LCP_CONF_ACK:
       if (!lcp->request_sent || pppoe_fsm_local_acked (lcp->state) ||
           id != lcp->id ||
-          n != sizeof (expected) || clib_memcmp (expected, options, n))
+          n != expected_len || clib_memcmp (expected, options, n))
         return;
       lcp->attempts = 0;
       lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_RCA);
       break;
     case LCP_CONF_NAK:
+    case LCP_CONF_REJ:
       if (!lcp->request_sent || pppoe_fsm_local_acked (lcp->state) ||
           id != lcp->id ||
-          n != 4 || options[0] != LCP_OPT_MRU || options[1] != 4)
+          !lcp_adjust_options (lcp, options, n, code == LCP_CONF_REJ))
         return;
-      {
-        u16 mru = lcp_u16 (options + 2);
-        if (mru < LCP_MIN_MRU || mru > PPPOE_LCP_MRU)
-          return;
-        lcp->local_mru = mru;
-        lcp->request_sent = 0;
-        lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_RCN);
-        lcp->id++;
-        lcp->deadline = now;
-      }
-      break;
-    case LCP_CONF_REJ:
-      if (lcp->request_sent && !pppoe_fsm_local_acked (lcp->state) &&
-          id == lcp->id &&
-          n == sizeof (expected) && !clib_memcmp (expected, options, n))
-        lcp->state = PPPOE_LCP_FAILED;
+      lcp->request_sent = 0;
+      lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_RCN);
+      lcp->id++;
+      lcp->deadline = now;
       break;
     case LCP_TERM_REQ:
       lcp_send_packet (send, ctx, LCP_TERM_ACK, id, 0, 0);
@@ -310,9 +457,15 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
         {
           u8 *reply = 0;
           vec_add (reply, options, n);
-          /* Local Magic-Number option was not negotiated. */
-          clib_memset (reply, 0, 4);
-          lcp_send_packet (send, ctx, LCP_ECHO_REPLY, id, reply, n);
+          if (clib_memcmp (options, &lcp->peer_magic, 4))
+            {
+              vec_free (reply);
+              lcp->state = PPPOE_LCP_FAILED;
+              break;
+            }
+          clib_memcpy_fast (reply, &lcp->local_magic, 4);
+          lcp_send_packet (send, ctx, LCP_ECHO_REPLY, id, reply,
+                           clib_min (n, lcp->peer_mru - 4));
           vec_free (reply);
         }
       break;
@@ -322,9 +475,13 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
       break;
     case LCP_ECHO_REPLY:
       if (lcp->state == PPPOE_LCP_OPENED && lcp->echo_pending &&
-          id == lcp->echo_id && n >= 4 &&
-          !clib_memcmp (options, &lcp->peer_magic, 4))
+          id == lcp->echo_id && n >= 4)
         {
+          if (clib_memcmp (options, &lcp->peer_magic, 4))
+            {
+              lcp->state = PPPOE_LCP_FAILED;
+              break;
+            }
           lcp->echo_pending = 0;
           lcp->echo_missed = 0;
         }
@@ -352,7 +509,10 @@ format_pppoe_lcp_state (u8 *s, va_list *args)
   const char *names[] = { "Down", "Req-Sent", "Ack-Rcvd", "Ack-Sent",
                           "Opened", "Failed", "Closing", "Stopping",
                           "Closed", "Stopped" };
-  return format (s, "%s local-mru %u peer-mru %u echo-missed %u",
+  return format (s,
+                 "%s local-mru %u peer-mru %u echo-missed %u "
+                 "local-magic 0x%08x peer-magic 0x%08x nak-count %u",
                  names[lcp->state], lcp->local_mru, lcp->peer_mru,
-                 lcp->echo_missed);
+                 lcp->echo_missed, clib_net_to_host_u32 (lcp->local_magic),
+                 clib_net_to_host_u32 (lcp->peer_magic), lcp->nak_count);
 }

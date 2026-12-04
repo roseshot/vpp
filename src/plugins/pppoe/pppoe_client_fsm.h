@@ -37,6 +37,7 @@ typedef enum
 
 #define PPPOE_FSM_MAX_CONFIGURE 10
 #define PPPOE_FSM_MAX_TERMINATE 2
+#define PPPOE_FSM_MAX_FAILURE 5
 #define PPPOE_FSM_RESTART_TIME 3
 
 static_always_inline int

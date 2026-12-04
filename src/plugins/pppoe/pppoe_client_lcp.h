@@ -31,10 +31,16 @@ typedef struct
   u8 attempts;
   u8 request_sent;
   u8 auth_supported;
+  u8 request_mru;
+  u8 request_magic;
+  u8 nak_count;
   u16 peer_auth;
   u16 local_mru;
   u16 peer_mru;
+  u32 local_magic;
   u32 peer_magic;
+  u32 magic_seed;
+  u32 last_magic_nak;
   u16 rejected_protocol;
   u8 echo_id;
   u8 echo_pending;
