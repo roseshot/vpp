@@ -23,6 +23,7 @@ pppoe_auth_reset (pppoe_auth_t *auth)
   auth->protocol = 0;
   auth->attempts = 0;
   auth->sent = 0;
+  auth->rechallenge_pending = 0;
   auth->deadline = 0;
 }
 
@@ -48,7 +49,6 @@ pppoe_auth_start (pppoe_auth_t *auth, u16 protocol, f64 now)
   else if (protocol == PPPOE_PAP_PROTOCOL)
     {
       auth->state = PPPOE_AUTH_PAP_WAIT;
-      auth->id++;
       auth->deadline = now;
     }
   else if (protocol == PPPOE_CHAP_PROTOCOL)
@@ -81,9 +81,14 @@ pppoe_auth_tick (pppoe_auth_t *auth, f64 now,
                   pppoe_auth_send_fn send, void *ctx)
 {
   if (auth->state == PPPOE_AUTH_DOWN ||
-      auth->state == PPPOE_AUTH_COMPLETE ||
       auth->state == PPPOE_AUTH_FAILED || auth->deadline > now)
     return;
+  if (auth->state == PPPOE_AUTH_COMPLETE)
+    {
+      if (auth->rechallenge_pending)
+        auth->state = PPPOE_AUTH_FAILED;
+      return;
+    }
 
   if (auth->state != PPPOE_AUTH_PAP_WAIT ||
       auth->attempts >= AUTH_MAX_REQUESTS)
@@ -96,9 +101,14 @@ pppoe_auth_tick (pppoe_auth_t *auth, f64 now,
   vec_add (payload, auth->username, vec_len (auth->username));
   vec_add1 (payload, (u8) vec_len (auth->secret));
   vec_add (payload, auth->secret, vec_len (auth->secret));
-  if (auth_packet (send, ctx, PPPOE_PAP_PROTOCOL, 1, auth->id, payload,
+  /* RFC 1334 section 2.2.1: every request gets a new identifier. */
+  u8 id = auth->id + 1;
+  if (auth_packet (send, ctx, PPPOE_PAP_PROTOCOL, 1, id, payload,
                    vec_len (payload)))
-    auth->sent = 1;
+    {
+      auth->id = id;
+      auth->sent = 1;
+    }
   auth_wipe (payload);
   vec_free (payload);
   auth->attempts++;
@@ -191,15 +201,28 @@ pppoe_auth_input (pppoe_auth_t *auth, u16 protocol, const u8 *data,
           return;
         }
       auth->id = id;
-      auth->state = PPPOE_AUTH_CHAP_RESULT;
-      auth->deadline = now + AUTH_TIMEOUT * AUTH_MAX_REQUESTS;
+      /* RFC 1994 permits challenges in the network phase. Keep the
+       * initial authentication complete so NCP and forwarding stay up. */
+      if (auth->state == PPPOE_AUTH_COMPLETE)
+        {
+          if (!auth->rechallenge_pending)
+            auth->deadline = now + AUTH_TIMEOUT * AUTH_MAX_REQUESTS;
+          auth->rechallenge_pending = 1;
+        }
+      else
+        {
+          auth->state = PPPOE_AUTH_CHAP_RESULT;
+          auth->deadline = now + AUTH_TIMEOUT * AUTH_MAX_REQUESTS;
+        }
     }
-  else if (auth->state == PPPOE_AUTH_CHAP_RESULT && id == auth->id)
+  else if ((auth->state == PPPOE_AUTH_CHAP_RESULT ||
+            auth->rechallenge_pending) && id == auth->id)
     {
-      if (code == 3)
-        auth->state = PPPOE_AUTH_COMPLETE;
-      else if (code == 4)
-        auth->state = PPPOE_AUTH_FAILED;
+      if (code == 3 || code == 4)
+        {
+          auth->rechallenge_pending = 0;
+          auth->state = code == 3 ? PPPOE_AUTH_COMPLETE : PPPOE_AUTH_FAILED;
+        }
     }
 }
 
