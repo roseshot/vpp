@@ -1,0 +1,443 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Native RFC 2516 discovery; PPP negotiation is a separate state machine. */
+
+#include <pppoe/pppoe.h>
+#include <vppinfra/atomics.h>
+
+enum
+{
+  DISC_PADI = 0x09,
+  DISC_PADO = 0x07,
+  DISC_PADR = 0x19,
+  DISC_PADS = 0x65,
+  DISC_PADT = 0xa7,
+  TAG_SERVICE = 0x0101,
+  TAG_AC_NAME = 0x0102,
+  TAG_HOST_UNIQ = 0x0103,
+  TAG_AC_COOKIE = 0x0104,
+  TAG_RELAY = 0x0110,
+};
+
+typedef enum
+{
+  DISC_WAIT_PADO,
+  DISC_WAIT_PADS,
+  DISC_ESTABLISHED,
+} discovery_state_t;
+
+typedef struct
+{
+  u8 ver_type;
+  u8 code;
+  u16 session_id;
+  u16 length;
+} discovery_header_t;
+
+STATIC_ASSERT_SIZEOF (discovery_header_t, 6);
+
+typedef struct
+{
+  u32 sw_if_index;
+  discovery_state_t state;
+  u8 local[6];
+  u8 peer[6];
+  u64 host_uniq;
+  u16 session_id;
+  u8 attempts;
+  f64 deadline;
+  u8 *padr_tags;
+} discovery_client_t;
+
+/* Only thread 0 touches the pool and protocol state. Workers only consult
+ * the interface map, published under the worker barrier, and hand off buffers.
+ */
+static discovery_client_t *clients;
+static u64 next_host_uniq;
+static u32 pending_packets;
+static vlib_node_registration_t pppoe_client_discovery_process;
+
+enum
+{
+  DISC_EVENT_RX = 1,
+  DISC_EVENT_KICK,
+  DISC_MAX_PENDING = 128,
+  DISC_MAX_PAYLOAD = 1494,
+};
+
+static discovery_client_t *
+discovery_find (u32 sw_if_index)
+{
+  if (!pppoe_client_discovery_enabled (sw_if_index))
+    return 0;
+  return pool_elt_at_index (clients,
+                           pppoe_main.discovery_by_sw_if_index[sw_if_index]);
+}
+
+static void
+discovery_append_tag (u8 **tags, u16 type, const void *value, u16 length)
+{
+  u16 header[2] = { clib_host_to_net_u16 (type),
+                    clib_host_to_net_u16 (length) };
+  vec_add (*tags, (u8 *) header, sizeof (header));
+  if (length)
+    vec_add (*tags, (const u8 *) value, length);
+}
+
+static void
+discovery_restart (discovery_client_t *c)
+{
+  vec_free (c->padr_tags);
+  c->state = DISC_WAIT_PADO;
+  c->session_id = 0;
+  c->attempts = 0;
+  c->deadline = 0;
+  c->host_uniq = clib_host_to_net_u64 (++next_host_uniq);
+  clib_memset (c->peer, 0xff, sizeof (c->peer));
+}
+
+static void
+discovery_send (vlib_main_t *vm, discovery_client_t *c, u8 code)
+{
+  vnet_main_t *vnm = vnet_get_main ();
+  u8 *tags = 0;
+  u32 bi, length;
+  u16 sid = code == DISC_PADT ? c->session_id : 0;
+  ethernet_header_t *eth;
+  discovery_header_t *ph;
+  vlib_buffer_t *b;
+  vlib_frame_t *f;
+
+  if (!vnet_sw_interface_is_api_valid (vnm, c->sw_if_index) ||
+      !vnet_sw_interface_is_admin_up (vnm, c->sw_if_index))
+    return;
+  if (code == DISC_PADI)
+    discovery_append_tag (&tags, TAG_SERVICE, 0, 0);
+  else if (code == DISC_PADR)
+    tags = vec_dup (c->padr_tags);
+  if (code != DISC_PADT)
+    discovery_append_tag (&tags, TAG_HOST_UNIQ, &c->host_uniq,
+                          sizeof (c->host_uniq));
+
+  length = sizeof (*eth) + sizeof (*ph) + vec_len (tags);
+  if (vec_len (tags) > DISC_MAX_PAYLOAD ||
+      length > vlib_buffer_get_default_data_size (vm) ||
+      vlib_buffer_alloc (vm, &bi, 1) != 1)
+    goto done;
+
+  b = vlib_get_buffer (vm, bi);
+  b->current_data = 0;
+  b->current_length = length;
+  vnet_buffer (b)->sw_if_index[VLIB_RX] = 0;
+  vnet_buffer (b)->sw_if_index[VLIB_TX] = c->sw_if_index;
+  eth = vlib_buffer_get_current (b);
+  clib_memcpy_fast (eth->src_address, c->local, 6);
+  clib_memcpy_fast (eth->dst_address, c->peer, 6);
+  eth->type = clib_host_to_net_u16 (ETHERNET_TYPE_PPPOE_DISCOVERY);
+  ph = (discovery_header_t *) (eth + 1);
+  ph->ver_type = PPPOE_VER_TYPE;
+  ph->code = code;
+  ph->session_id = clib_host_to_net_u16 (sid);
+  ph->length = clib_host_to_net_u16 (vec_len (tags));
+  if (vec_len (tags))
+    clib_memcpy_fast (ph + 1, tags, vec_len (tags));
+
+  f = vnet_get_frame_to_sw_interface (vnm, c->sw_if_index);
+  ((u32 *) vlib_frame_vector_args (f))[0] = bi;
+  f->n_vectors = 1;
+  vnet_put_frame_to_sw_interface (vnm, c->sw_if_index, f);
+
+done:
+  vec_free (tags);
+}
+
+/* Validate every tag before changing state. Retain only tags that RFC 2516
+ * requires the client to echo in PADR.
+ */
+static int
+discovery_parse_tags (discovery_client_t *c, const u8 *data, u16 len,
+                      u8 require_ac, u8 **padr_tags)
+{
+  u8 have_host = 0, have_service = 0, have_ac = 0;
+  u8 have_cookie = 0, have_relay = 0;
+
+  while (len)
+    {
+      u16 h[2], type, n;
+      if (len < sizeof (h))
+        return 0;
+      clib_memcpy_fast (h, data, sizeof (h));
+      type = clib_net_to_host_u16 (h[0]);
+      n = clib_net_to_host_u16 (h[1]);
+      data += sizeof (h);
+      len -= sizeof (h);
+      if (n > len)
+        return 0;
+
+      switch (type)
+        {
+        case 0:
+          if (n || len)
+            return 0;
+          break;
+        case TAG_HOST_UNIQ:
+          if (have_host || n != sizeof (c->host_uniq) ||
+              clib_memcmp (data, &c->host_uniq, n))
+            return 0;
+          have_host = 1;
+          break;
+        case TAG_SERVICE:
+          if (!have_service)
+            discovery_append_tag (padr_tags, type, data, n);
+          have_service = 1;
+          break;
+        case TAG_AC_NAME:
+          have_ac = 1;
+          break;
+        case TAG_AC_COOKIE:
+          if (have_cookie)
+            return 0;
+          discovery_append_tag (padr_tags, type, data, n);
+          have_cookie = 1;
+          break;
+        case TAG_RELAY:
+          if (have_relay)
+            return 0;
+          discovery_append_tag (padr_tags, type, data, n);
+          have_relay = 1;
+          break;
+        case 0x0201: /* Service-Name-Error */
+        case 0x0202: /* AC-System-Error */
+        case 0x0203: /* Generic-Error */
+          return 0;
+        default:
+          break;
+        }
+      data += n;
+      len -= n;
+    }
+
+  return have_host && have_service && (!require_ac || have_ac) &&
+         vec_len (*padr_tags) + 4 + sizeof (c->host_uniq) <= DISC_MAX_PAYLOAD;
+}
+
+static void
+discovery_rx (vlib_main_t *vm, u32 bi)
+{
+  vlib_buffer_t *b = vlib_get_buffer (vm, bi);
+  discovery_client_t *c =
+    discovery_find (vnet_buffer (b)->sw_if_index[VLIB_RX]);
+  ethernet_header_t *eth = vlib_buffer_get_current (b);
+  discovery_header_t *ph;
+  u16 len, sid;
+  u8 *tags = 0;
+
+  if (!c || b->current_length < sizeof (*eth) + sizeof (*ph) ||
+      (b->flags & VLIB_BUFFER_NEXT_PRESENT))
+    goto done;
+  if (eth->type != clib_host_to_net_u16 (ETHERNET_TYPE_PPPOE_DISCOVERY) ||
+      clib_memcmp (eth->dst_address, c->local, 6) ||
+      (eth->src_address[0] & 1))
+    goto done;
+
+  ph = (discovery_header_t *) (eth + 1);
+  len = clib_net_to_host_u16 (ph->length);
+  sid = clib_net_to_host_u16 (ph->session_id);
+  if (ph->ver_type != PPPOE_VER_TYPE || len > DISC_MAX_PAYLOAD ||
+      len > b->current_length - sizeof (*eth) - sizeof (*ph))
+    goto done;
+
+  if (c->state == DISC_WAIT_PADO && ph->code == DISC_PADO && !sid &&
+      discovery_parse_tags (c, (u8 *) (ph + 1), len, 1, &tags))
+    {
+      clib_memcpy_fast (c->peer, eth->src_address, 6);
+      vec_free (c->padr_tags);
+      c->padr_tags = tags;
+      tags = 0;
+      c->state = DISC_WAIT_PADS;
+      c->attempts = 0;
+      c->deadline = 0;
+    }
+  else if (c->state == DISC_WAIT_PADS && ph->code == DISC_PADS &&
+           sid && sid != 0xffff &&
+           !clib_memcmp (eth->src_address, c->peer, 6) &&
+           discovery_parse_tags (c, (u8 *) (ph + 1), len, 0, &tags))
+    {
+      c->session_id = sid;
+      c->state = DISC_ESTABLISHED;
+      vec_free (c->padr_tags);
+      /* Do not create an IP forwarding session until PPP reaches Opened. */
+    }
+  else if (c->state == DISC_ESTABLISHED && ph->code == DISC_PADT &&
+           sid == c->session_id &&
+           !clib_memcmp (eth->src_address, c->peer, 6))
+    discovery_restart (c);
+
+done:
+  vec_free (tags);
+  vlib_buffer_free (vm, &bi, 1);
+  clib_atomic_fetch_sub (&pending_packets, 1);
+}
+
+VLIB_NODE_FN (pppoe_client_discovery_input_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  u32 *from = vlib_frame_vector_args (frame);
+  for (u32 i = 0; i < frame->n_vectors; i++)
+    {
+      if (clib_atomic_fetch_add (&pending_packets, 1) >= DISC_MAX_PENDING)
+        {
+          clib_atomic_fetch_sub (&pending_packets, 1);
+          vlib_buffer_free (vm, &from[i], 1);
+          continue;
+        }
+      vlib_process_signal_event_mt (vm, pppoe_client_discovery_process.index,
+                                    DISC_EVENT_RX, from[i]);
+    }
+  return frame->n_vectors;
+}
+
+VLIB_REGISTER_NODE (pppoe_client_discovery_input_node) = {
+  .name = "pppoe-client-discovery-input",
+  .vector_size = sizeof (u32),
+  .type = VLIB_NODE_TYPE_INTERNAL,
+};
+
+static uword
+discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
+                   vlib_frame_t *frame)
+{
+  uword *events = 0;
+  while (1)
+    {
+      discovery_client_t *c;
+      vlib_process_wait_for_event_or_clock (vm, 0.25);
+      uword type = vlib_process_get_events (vm, &events);
+      if (type == DISC_EVENT_RX)
+        for (uword i = 0; i < vec_len (events); i++)
+          discovery_rx (vm, events[i]);
+      vec_reset_length (events);
+
+      f64 now = vlib_time_now (vm);
+      pool_foreach (c, clients)
+        {
+          if (c->state == DISC_ESTABLISHED || c->deadline > now)
+            continue;
+          if (c->attempts >= 4)
+            discovery_restart (c);
+          discovery_send (vm, c, c->state == DISC_WAIT_PADO ?
+                                 DISC_PADI : DISC_PADR);
+          c->attempts++;
+          c->deadline = now + 3;
+        }
+    }
+  return 0;
+}
+
+VLIB_REGISTER_NODE (pppoe_client_discovery_process) = {
+  .name = "pppoe-client-discovery-process",
+  .function = discovery_process,
+  .type = VLIB_NODE_TYPE_PROCESS,
+};
+
+static void
+discovery_remove (discovery_client_t *c)
+{
+  vlib_main_t *vm = vlib_get_main ();
+  vlib_worker_thread_barrier_sync (vm);
+  pppoe_main.discovery_by_sw_if_index[c->sw_if_index] = ~0;
+  vlib_worker_thread_barrier_release (vm);
+  vec_free (c->padr_tags);
+  pool_put (clients, c);
+}
+
+static clib_error_t *
+discovery_interface_add_del (vnet_main_t *vnm, u32 sw_if_index, u32 is_add)
+{
+  discovery_client_t *c;
+  if (!is_add && (c = discovery_find (sw_if_index)))
+    discovery_remove (c);
+  return 0;
+}
+
+VNET_SW_INTERFACE_ADD_DEL_FUNCTION (discovery_interface_add_del);
+
+static clib_error_t *
+discovery_command (vlib_main_t *vm, unformat_input_t *input,
+                   vlib_cli_command_t *cmd)
+{
+  vnet_main_t *vnm = vnet_get_main ();
+  u32 sw_if_index = ~0;
+  int start;
+  discovery_client_t *c;
+  vnet_hw_interface_t *hw;
+
+  if (unformat (input, "start interface %U", unformat_vnet_sw_interface,
+                vnm, &sw_if_index))
+    start = 1;
+  else if (unformat (input, "stop interface %U", unformat_vnet_sw_interface,
+                     vnm, &sw_if_index))
+    start = 0;
+  else
+    return clib_error_return (0, "expected start/stop interface <if>");
+
+  if (!vnet_sw_interface_is_api_valid (vnm, sw_if_index))
+    return clib_error_return (0, "invalid interface");
+  c = discovery_find (sw_if_index);
+  if (!start)
+    {
+      if (!c)
+        return clib_error_return (0, "discovery is not configured");
+      if (c->state == DISC_ESTABLISHED)
+        discovery_send (vm, c, DISC_PADT);
+      discovery_remove (c);
+      return 0;
+    }
+
+  if (c || sw_if_index == pppoe_main.cp_if_index)
+    return clib_error_return (0, "interface already in use by PPPoE");
+  hw = vnet_get_sup_hw_interface (vnm, sw_if_index);
+  if (vnet_get_sw_interface (vnm, sw_if_index)->type !=
+        VNET_SW_INTERFACE_TYPE_HARDWARE ||
+      hw->hw_class_index != ethernet_hw_interface_class.index ||
+      vec_len (hw->hw_address) != 6)
+    return clib_error_return (0, "untagged Ethernet interface required");
+
+  pool_get_zero (clients, c);
+  c->sw_if_index = sw_if_index;
+  clib_memcpy_fast (c->local, hw->hw_address, 6);
+  discovery_restart (c);
+  vlib_worker_thread_barrier_sync (vm);
+  vec_validate_init_empty (pppoe_main.discovery_by_sw_if_index, sw_if_index,
+                           ~0);
+  pppoe_main.discovery_by_sw_if_index[sw_if_index] = c - clients;
+  vlib_worker_thread_barrier_release (vm);
+  vlib_process_signal_event (vm, pppoe_client_discovery_process.index,
+                             DISC_EVENT_KICK, 0);
+  return 0;
+}
+
+VLIB_CLI_COMMAND (pppoe_client_discovery_command, static) = {
+  .path = "pppoe client discovery",
+  .short_help = "pppoe client discovery start|stop interface <if>",
+  .function = discovery_command,
+};
+
+static clib_error_t *
+show_discovery (vlib_main_t *vm, unformat_input_t *input,
+                vlib_cli_command_t *cmd)
+{
+  discovery_client_t *c;
+  const char *states[] = { "PADI", "PADR", "PADS (PPP pending)" };
+  pool_foreach (c, clients)
+    vlib_cli_output (vm, "%U state %s peer %U session-id %u",
+                     format_vnet_sw_if_index_name, vnet_get_main (),
+                     c->sw_if_index, states[c->state],
+                     format_ethernet_address, c->peer, c->session_id);
+  return 0;
+}
+
+VLIB_CLI_COMMAND (show_pppoe_client_discovery, static) = {
+  .path = "show pppoe client discovery",
+  .short_help = "show pppoe client discovery",
+  .function = show_discovery,
+};

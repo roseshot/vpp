@@ -21,8 +21,23 @@ ingress verifies the access interface and destination MAC. Legacy server
 session dumps deliberately exclude client sessions; use the CLI for now.
 Existing BNG control-plane dispatch remains unchanged.
 
-Next increments: interface-scoped lookup and native discovery with main-thread
-ownership; PPP FSM/LCP and PAP/CHAP; IPCP/IPv6CP, address/route lifecycle and
+Native discovery is also available experimentally on a dedicated untagged
+Ethernet access interface:
+
+```
+pppoe client discovery start interface <ethernet-if>
+show pppoe client discovery
+pppoe client discovery stop interface <ethernet-if>
+```
+
+This sends PADI/PADR, matches Host-Uniq, echoes AC-Cookie and Relay-Session-ID,
+records a successful PADS, handles PADT, and retries using a VLIB process.
+Discovery input is handed to the main thread with a bounded pending-buffer
+count. PADS alone does not authorize IP forwarding; the native PPP state
+machine is not yet implemented. Do not combine the discovery command with a
+manually provisioned session on the same access interface.
+
+Next increments: interface-scoped lookup; PPP FSM/LCP and PAP/CHAP; IPCP/IPv6CP, address/route lifecycle and
 negotiated MRU; reconnect, keepalive, API and integration tests. New protocol
 code should be written from RFCs using VPP pools, vectors and timers, without
 vendoring pppd or adding a new OpenSSL dependency.

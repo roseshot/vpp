@@ -9,6 +9,7 @@
 #define foreach_pppoe_cp_next        \
 _(DROP, "error-drop")                  \
 _(INTERFACE, "interface-output" )      \
+_(CLIENT_DISCOVERY, "pppoe-client-discovery-input") \
 
 typedef enum
 {
@@ -95,6 +96,8 @@ VLIB_NODE_FN (pppoe_cp_dispatch_node) (vlib_main_t * vm,
 	  u32 bucket0;
 	  u32 next0;
           u32 error0 = 0;
+          u8 code0 = 0;
+          u16 proto0 = 0;
 	  u32 rx_sw_if_index0=~0, tx_sw_if_index0=~0, len0;
 	  vnet_hw_interface_t *hi;
 	  vnet_sw_interface_t *si;
@@ -111,7 +114,14 @@ VLIB_NODE_FN (pppoe_cp_dispatch_node) (vlib_main_t * vm,
           pppoe0 = vlib_buffer_get_current (b0);
           rx_sw_if_index0 = vnet_buffer(b0)->sw_if_index[VLIB_RX];
 
-          if (PREDICT_FALSE (pppoe0->ver_type != PPPOE_VER_TYPE))
+          if (b0->current_length >= 6)
+            {
+              code0 = pppoe0->code;
+              if (!code0 && b0->current_length >= sizeof (*pppoe0))
+                proto0 = clib_net_to_host_u16 (pppoe0->ppp_proto);
+            }
+          if (PREDICT_FALSE (b0->current_length < 6 ||
+                             pppoe0->ver_type != PPPOE_VER_TYPE))
 	    {
 	      error0 = PPPOE_ERROR_BAD_VER_TYPE;
 	      next0 = PPPOE_INPUT_NEXT_DROP;
@@ -120,6 +130,20 @@ VLIB_NODE_FN (pppoe_cp_dispatch_node) (vlib_main_t * vm,
 
           vlib_buffer_reset(b0);
           h0 = vlib_buffer_get_current (b0);
+
+          if (b0->current_length < sizeof (*h0))
+            {
+              error0 = PPPOE_ERROR_BAD_VER_TYPE;
+              next0 = PPPOE_CP_NEXT_DROP;
+              goto trace00;
+            }
+
+          if (pppoe_client_discovery_enabled (rx_sw_if_index0) &&
+              h0->type == clib_host_to_net_u16 (ETHERNET_TYPE_PPPOE_DISCOVERY))
+            {
+              next0 = PPPOE_CP_NEXT_CLIENT_DISCOVERY;
+              goto trace00;
+            }
 
           if(rx_sw_if_index0 == pem->cp_if_index)
             {
@@ -195,8 +219,8 @@ VLIB_NODE_FN (pppoe_cp_dispatch_node) (vlib_main_t * vm,
               tr->error = error0;
               tr->sw_if_index = tx_sw_if_index0;
               tr->cp_if_index = pem->cp_if_index;
-              tr->pppoe_code = pppoe0->code;
-              tr->ppp_proto = clib_net_to_host_u16(pppoe0->ppp_proto);
+              tr->pppoe_code = code0;
+              tr->ppp_proto = proto0;
             }
 	  vlib_validate_buffer_enqueue_x1 (vm, node, next_index,
 					   to_next, n_left_to_next,

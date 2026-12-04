@@ -154,6 +154,9 @@ typedef struct
   /* used for pppoe cp path */
   u32 cp_if_index;
 
+  /* Native discovery: worker-visible access-interface ownership map. */
+  u32 *discovery_by_sw_if_index;
+
   /* API message ID base */
   u16 msg_id_base;
 
@@ -164,6 +167,13 @@ typedef struct
 } pppoe_main_t;
 
 extern pppoe_main_t pppoe_main;
+
+static_always_inline int
+pppoe_client_discovery_enabled (u32 sw_if_index)
+{
+  u32 *map = pppoe_main.discovery_by_sw_if_index;
+  return sw_if_index < vec_len (map) && map[sw_if_index] != ~0;
+}
 
 extern vlib_node_registration_t pppoe_input_node;
 extern vlib_node_registration_t pppoe_cp_dispatch_node;

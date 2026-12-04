@@ -16,6 +16,7 @@ add_vpp_plugin(pppoe
   pppoe_api.c
   pppoe.c
   pppoe_cp.c
+  pppoe_client_discovery.c
   pppoe_cp_node.c
   pppoe_decap.c
 
