@@ -219,14 +219,16 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
       lcp_peer_request (lcp, id, options, n, now, send, ctx);
       break;
     case LCP_CONF_ACK:
-      if (!lcp->request_sent || pppoe_fsm_local_acked (lcp->state) || id != lcp->id ||
+      if (!lcp->request_sent || pppoe_fsm_local_acked (lcp->state) ||
+          id != lcp->id ||
           n != sizeof (expected) || clib_memcmp (expected, options, n))
         return;
       lcp->attempts = 0;
       lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_RCA);
       break;
     case LCP_CONF_NAK:
-      if (!lcp->request_sent || pppoe_fsm_local_acked (lcp->state) || id != lcp->id ||
+      if (!lcp->request_sent || pppoe_fsm_local_acked (lcp->state) ||
+          id != lcp->id ||
           n != 4 || options[0] != LCP_OPT_MRU || options[1] != 4)
         return;
       {
@@ -235,13 +237,14 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
           return;
         lcp->local_mru = mru;
         lcp->request_sent = 0;
-          lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_RCN);
-          lcp->id++;
-          lcp->deadline = now;
+        lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_RCN);
+        lcp->id++;
+        lcp->deadline = now;
       }
       break;
     case LCP_CONF_REJ:
-      if (lcp->request_sent && !pppoe_fsm_local_acked (lcp->state) && id == lcp->id &&
+      if (lcp->request_sent && !pppoe_fsm_local_acked (lcp->state) &&
+          id == lcp->id &&
           n == sizeof (expected) && !clib_memcmp (expected, options, n))
         lcp->state = PPPOE_LCP_FAILED;
       break;
@@ -281,9 +284,9 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
     case LCP_DISCARD_REQ:
       break;
     default:
-      if (lcp->state == PPPOE_LCP_OPENED)
-        lcp_send_packet (send, ctx, LCP_CODE_REJ, ++lcp->id, data,
-                         clib_min (plen, lcp->peer_mru - 4));
+      /* RUC is valid during negotiation as well as in Opened. */
+      lcp_send_packet (send, ctx, LCP_CODE_REJ, ++lcp->code_reject_id,
+                       data, clib_min (plen, lcp->peer_mru - 4));
       break;
     }
 }
