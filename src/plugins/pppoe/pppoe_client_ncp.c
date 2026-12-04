@@ -14,7 +14,6 @@ enum
   NCP_CONF_REJ = 4,
   NCP_TERM_REQ = 5,
   NCP_TERM_ACK = 6,
-  NCP_MAX_REQUESTS = 10,
 };
 
 static u8
@@ -41,19 +40,6 @@ ncp_value_valid (const pppoe_ncp_t *ncp, const u8 *value)
       (!value[0] || value[0] == 127 || value[0] >= 224))
     return 0;
   return 1;
-}
-
-static void
-ncp_state_update (pppoe_ncp_t *ncp)
-{
-  if (ncp->local_acked && ncp->peer_acked)
-    ncp->state = PPPOE_NCP_OPENED;
-  else if (ncp->local_acked)
-    ncp->state = PPPOE_NCP_ACK_RCVD;
-  else if (ncp->peer_acked)
-    ncp->state = PPPOE_NCP_ACK_SENT;
-  else
-    ncp->state = PPPOE_NCP_REQ_SENT;
 }
 
 static u8
@@ -115,24 +101,21 @@ pppoe_ncp_tick (pppoe_ncp_t *ncp, f64 now, pppoe_auth_send_fn send,
   if (ncp->state == PPPOE_NCP_DOWN || ncp->state == PPPOE_NCP_OPENED ||
       ncp->state == PPPOE_NCP_FAILED || ncp->deadline > now)
     return;
-  if (ncp->attempts >= NCP_MAX_REQUESTS)
+  if (ncp->attempts >= PPPOE_FSM_MAX_CONFIGURE)
     {
-      ncp->state = PPPOE_NCP_FAILED;
+      ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_TO_EXPIRED);
       return;
     }
 
-  if (ncp->local_acked)
-    {
-      ncp->local_acked = 0;
-      ncp->id++;
-    }
+  if (pppoe_fsm_local_acked (ncp->state))
+    ncp->id++;
+  ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_TO_MORE);
   u8 option[10];
   u8 len = ncp_option (ncp, option);
   ncp->request_sent = ncp_send (ncp, send, ctx, NCP_CONF_REQ, ncp->id,
                                option, len);
   ncp->attempts++;
-  ncp->deadline = now + 3;
-  ncp_state_update (ncp);
+  ncp->deadline = now + PPPOE_FSM_RESTART_TIME;
 }
 
 static void
@@ -166,13 +149,14 @@ ncp_peer_request (pppoe_ncp_t *ncp, u8 id, const u8 *data, u16 len,
 
   if (ncp->state == PPPOE_NCP_OPENED)
     {
-      ncp->local_acked = 0;
+      ncp->state = PPPOE_NCP_REQ_SENT;
       ncp->request_sent = 0;
       ncp->attempts = 0;
       ncp->id++;
       ncp->deadline = now;
     }
-  ncp->peer_acked = 0;
+  /* A successfully transmitted Ack is the RCR+ event. */
+  u8 acked = 0;
   if (vec_len (reject))
     ncp_send (ncp, send, ctx, NCP_CONF_REJ, id, reject, vec_len (reject));
   else if (ncp->protocol == PPPOE_IPV6CP_PROTOCOL && (!seen || bad_value))
@@ -192,9 +176,10 @@ ncp_peer_request (pppoe_ncp_t *ncp, u8 id, const u8 *data, u16 len,
   else if (ncp_send (ncp, send, ctx, NCP_CONF_ACK, id, data, len))
     {
       clib_memcpy_fast (ncp->peer, peer, n);
-      ncp->peer_acked = 1;
+      acked = 1;
     }
-  ncp_state_update (ncp);
+  ncp->state = pppoe_fsm_event (ncp->state, acked ? PPPOE_FSM_RCR_GOOD :
+                                                  PPPOE_FSM_RCR_BAD);
 
 done:
   vec_free (reject);
@@ -216,7 +201,7 @@ pppoe_ncp_input (pppoe_ncp_t *ncp, const u8 *data, u16 len,
   u16 n = plen - 4;
   u8 expected[10];
   u8 expected_len = ncp_option (ncp, expected);
-  u8 matching = ncp->request_sent && !ncp->local_acked && id == ncp->id;
+  u8 matching = ncp->request_sent && !pppoe_fsm_local_acked (ncp->state) && id == ncp->id;
 
   switch (code)
     {
@@ -227,21 +212,22 @@ pppoe_ncp_input (pppoe_ncp_t *ncp, const u8 *data, u16 len,
       if (!matching || n != expected_len ||
           clib_memcmp (opt, expected, n) ||
           !ncp_value_valid (ncp, ncp->local) ||
-          (ncp->peer_acked &&
+          (pppoe_fsm_peer_acked (ncp->state) &&
            !clib_memcmp (ncp->local, ncp->peer, ncp_value_size (ncp))))
         return;
-      ncp->local_acked = 1;
-      ncp_state_update (ncp);
+      ncp->attempts = 0;
+      ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_RCA);
       break;
     case NCP_CONF_NAK:
       if (!matching || n != expected_len ||
           opt[0] != ncp_option_type (ncp) || opt[1] != expected_len ||
           !ncp_value_valid (ncp, opt + 2) ||
-          (ncp->peer_acked &&
+          (pppoe_fsm_peer_acked (ncp->state) &&
            !clib_memcmp (opt + 2, ncp->peer, ncp_value_size (ncp))))
         return;
       clib_memcpy_fast (ncp->local, opt + 2, ncp_value_size (ncp));
       ncp->request_sent = 0;
+       ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_RCN);
       ncp->id++;
       ncp->deadline = now;
       break;
