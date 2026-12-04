@@ -25,9 +25,8 @@ typedef struct
 {
   pppoe_lcp_state_t state;
   u8 id;
+  u8 code_reject_id;
   u8 attempts;
-  u8 local_acked;
-  u8 peer_acked;
   u8 request_sent;
   u8 auth_supported;
   u16 peer_auth;
