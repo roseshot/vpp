@@ -194,8 +194,15 @@ void
 pppoe_ncp_tick (pppoe_ncp_t *ncp, f64 now, pppoe_auth_send_fn send,
                  void *ctx)
 {
+  if (ncp->deadline > now)
+    return;
+  if (ncp->state == PPPOE_FSM_STOPPING)
+    {
+      ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_TO_EXPIRED);
+      return;
+    }
   if (ncp->state == PPPOE_NCP_DOWN || ncp->state == PPPOE_NCP_OPENED ||
-      ncp->state == PPPOE_NCP_FAILED || ncp->deadline > now)
+      pppoe_ncp_unavailable (ncp->state))
     return;
   if (ncp->attempts >= ncp->limits.max_configure)
     {
@@ -243,7 +250,7 @@ ncp_peer_request (pppoe_ncp_t *ncp, u8 id, const u8 *data, u16 len,
       left -= size;
     }
 
-  if (ncp->state == PPPOE_NCP_OPENED)
+  if (ncp->state == PPPOE_NCP_OPENED || ncp->state == PPPOE_FSM_STOPPED)
     {
       ncp->state = PPPOE_NCP_REQ_SENT;
       ncp->request_sent = 0;
@@ -310,6 +317,16 @@ pppoe_ncp_input (pppoe_ncp_t *ncp, const u8 *data, u16 len,
     return;
 
   u8 code = data[0], id = data[1];
+  /* RFC 1661 RTR in Stopping/Stopped: acknowledge repeated termination.
+   * In Stopped a new peer Configure-Request can reopen the NCP. */
+  if (ncp->state == PPPOE_FSM_STOPPING ||
+      ncp->state == PPPOE_FSM_STOPPED)
+    {
+      if (code == NCP_TERM_REQ)
+        ncp_send (ncp, send, ctx, NCP_TERM_ACK, id, 0, 0);
+      if (ncp->state == PPPOE_FSM_STOPPING || code != NCP_CONF_REQ)
+        return;
+    }
   const u8 *opt = data + 4;
   u16 n = plen - 4;
   u8 expected[18];
@@ -376,7 +393,12 @@ pppoe_ncp_input (pppoe_ncp_t *ncp, const u8 *data, u16 len,
       break;
     case NCP_TERM_REQ:
       ncp_send (ncp, send, ctx, NCP_TERM_ACK, id, 0, 0);
-      ncp->state = PPPOE_NCP_FAILED;
+      ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_RTR);
+      if (ncp->state == PPPOE_FSM_STOPPING)
+        {
+          ncp->attempts = 0;
+          ncp->deadline = now + ncp->limits.restart_time;
+        }
       break;
     case NCP_TERM_ACK:
       break;
@@ -397,7 +419,8 @@ format_pppoe_ncp_state (u8 *s, va_list *args)
 {
   const pppoe_ncp_t *ncp = va_arg (*args, const pppoe_ncp_t *);
   const char *names[] = { "Down", "Req-Sent", "Ack-Rcvd", "Ack-Sent",
-                          "Opened", "Failed" };
+                          "Opened", "Failed", "Closing", "Stopping",
+                          "Closed", "Stopped" };
   s = format (s, "%s", names[ncp->state]);
   if (ncp->state != PPPOE_NCP_OPENED)
     return s;

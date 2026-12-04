@@ -144,7 +144,9 @@ recorded by the CLI transport/history or trace; PAP also sends a cleartext
 password on the PPP link. Do not use production credentials through this
 experimental CLI; a secure configuration interface is required.
 CHAP-MD5 uses VNET's existing raw hash API and fails closed if no MD5 engine
-is registered. The plugin adds no OpenSSL link dependency. Authentication completion alone still does not install addresses, routes
+is registered. The plugin adds no OpenSSL link dependency. Initial CHAP and network-phase rechallenge each have a bounded response
+window; repeated challenges cannot indefinitely extend it. Authentication
+completion alone still does not install addresses, routes
 or IP forwarding.
 
 IPCP requests an IPv4 address and accepts a nonzero unicast address from
@@ -170,7 +172,11 @@ the receive key, MRU, MTU and existing unicast/multicast adjacency rewrites
 before forwarding resumes. Admin-down on the managed interface pauses
 automatic discovery; admin-up permits redial. Explicit disconnect or
 access-interface deletion destroys the managed interface. A single NCP
-loss withdraws only that family.
+loss withdraws only that family. Peer NCP termination enters Stopping,
+acknowledges repeated Terminate-Requests, then enters Stopped after the
+Restart interval. A fresh peer Configure-Request may reopen that family
+without changing the PPPoE session or interrupting the other family.
+A fatally rejected NCP remains failed until link renegotiation.
 
 Set VRF bindings while the retained interface is detached; live VRF changes
 during negotiated forwarding and manual changes to negotiated addresses
@@ -224,7 +230,8 @@ Max-Terminate applies to LCP and Max-Failure to LCP Naks and IPv6CP IID
 negotiation. Discovery and authentication retain their own retry policy.
 The client details message also reports the requested service, payload
 limits, local/peer Magic-Numbers, negotiated DNS, last discovery error,
-closing flag and last observed retry/termination cause. DNS addresses are
+closing flag and last observed retry/termination cause. MRUs and magic
+numbers are zero in dump output while no PPP session exists. DNS addresses are
 zero unless IPCP forwarding is enabled.
 
 Subscribe using want_pppoe_client_events with the access interface or ~0.

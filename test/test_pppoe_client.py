@@ -785,12 +785,13 @@ class TestPPPoEClient(VppTestCase):
                     time.sleep(0.05)
                 self.assertTrue(restored.ip4_up and restored.ip6_up)
                 self.assertEqual(restored.network_sw_if_index, row.network_sw_if_index)
-                # IPv6CP failure must leave IPv4 forwarding intact.
-                ack = self.send_and_expect(
-                    wan, [ncp_packet(0x8057, 5, 122)], wan
-                )[0]
-                self.assertEqual(bytes(ack[PPPoE].payload)[:6],
-                                 struct.pack("!HBBH", 0x8057, 6, 122, 4))
+                # Termination and retransmission must not disturb IPv4.
+                for ident in (122, 123):
+                    ack = self.send_and_expect(
+                        wan, [ncp_packet(0x8057, 5, ident)], wan
+                    )[0]
+                    self.assertEqual(bytes(ack[PPPoE].payload)[:6],
+                                     struct.pack("!HBBH", 0x8057, 6, ident, 4))
                 remaining = self.vapi.pppoe_client_dump(
                     sw_if_index=wan.sw_if_index)[0]
                 self.assertTrue(remaining.ip4_up)
@@ -798,6 +799,31 @@ class TestPPPoEClient(VppTestCase):
                 self.assertEqual(remaining.network_sw_if_index, row.network_sw_if_index)
                 self.send_and_expect(wan, [inbound] * 5, lan)
                 self.send_and_expect(lan, [outbound], wan)
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    state = self.vapi.cli("show pppoe client")
+                    if "ipv6cp Stopped" in state:
+                        break
+                    time.sleep(0.05)
+                self.assertIn("ipv6cp Stopped", state)
+                # A fresh Configure-Request reopens only the stopped family.
+                replies = self.send_and_expect(
+                    wan, [ncp_packet(0x8057, 1, 124, peer6)], wan, n_rx=2
+                )
+                conf = {bytes(p[PPPoE].payload)[2]: bytes(p[PPPoE].payload)
+                        for p in replies}
+                self.assertEqual(set(conf), {1, 2})
+                self.pg_send(wan, [ncp_packet(0x8057, 2, conf[1][3], conf[1][6:])])
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    restored = self.vapi.pppoe_client_dump(
+                        sw_if_index=wan.sw_if_index)[0]
+                    if restored.ip6_up:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(restored.ip4_up and restored.ip6_up)
+                self.assertEqual(restored.network_sw_if_index, row.network_sw_if_index)
+                self.assertEqual(restored.session_id, row.session_id)
 
             padt = (
                 Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8863)
@@ -941,6 +967,7 @@ class TestPPPoEClient(VppTestCase):
                 self.assertEqual(closed.network_sw_if_index,
                                  row.network_sw_if_index)
                 self.assertEqual(closed.session_id, 0)
+                self.assertEqual((closed.local_mru, closed.peer_mru), (0, 0))
             self.assertNotIn("client-mode", self.vapi.cli("show pppoe session"))
             self.assertNotIn("192.0.2.2", self.vapi.cli("show interface address"))
             if redial:

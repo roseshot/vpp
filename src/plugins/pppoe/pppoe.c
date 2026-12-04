@@ -646,7 +646,9 @@ pppoe_client_link_state (pppoe_session_t *t)
   u32 flags = t->session_id && t->client_protocols &&
                 vnet_sw_interface_is_admin_up (vnm, t->sw_if_index) ?
                 VNET_HW_INTERFACE_FLAG_LINK_UP : 0;
-  vnet_error_report (vnet_hw_interface_set_flags (vnm, t->hw_if_index, flags));
+  vnet_hw_interface_t *hw = vnet_get_hw_interface (vnm, t->hw_if_index);
+  if ((hw->flags & VNET_HW_INTERFACE_FLAG_LINK_UP) != flags)
+    vnet_error_report (vnet_hw_interface_set_flags (vnm, t->hw_if_index, flags));
 }
 
 /* A distinct, low-priority source owns only routes created by this client. */

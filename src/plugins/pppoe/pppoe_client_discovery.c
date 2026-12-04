@@ -260,6 +260,8 @@ discovery_restart (discovery_client_t *c)
   c->state = DISC_WAIT_PADO;
   c->lcp.state = PPPOE_LCP_DOWN;
   c->lcp.max_mru = PPPOE_LCP_MRU;
+  c->lcp.local_mru = c->lcp.peer_mru = 0;
+  c->lcp.local_magic = c->lcp.peer_magic = 0;
   c->advertised_payload = discovery_access_payload (c);
   c->offered_payload = PPPOE_LCP_MRU;
   pppoe_auth_reset (&c->auth);
@@ -356,7 +358,8 @@ discovery_ppp_send (void *ctx, u16 protocol, const u8 *data, u16 len)
   vlib_main_t *vm = vlib_get_main ();
   vnet_main_t *vnm = vnet_get_main ();
   u32 bi;
-  if (!vnet_sw_interface_is_api_valid (vnm, c->sw_if_index) ||
+  if (!c->session_id || c->state != DISC_ESTABLISHED ||
+      !vnet_sw_interface_is_api_valid (vnm, c->sw_if_index) ||
       !vnet_sw_interface_is_admin_up (vnm, c->sw_if_index) ||
       len > c->lcp.peer_mru)
     return 0;
@@ -429,8 +432,8 @@ discovery_begin_close (discovery_client_t *c, f64 now)
     c->last_reason = PPPOE_REASON_LCP_FAILURE;
   else if (c->auth.state == PPPOE_AUTH_FAILED)
     c->last_reason = PPPOE_REASON_AUTH_FAILURE;
-  else if (c->ipcp.state == PPPOE_NCP_FAILED &&
-           c->ipv6cp.state == PPPOE_NCP_FAILED)
+  else if (pppoe_ncp_unavailable (c->ipcp.state) &&
+                   pppoe_ncp_unavailable (c->ipv6cp.state))
     c->last_reason = PPPOE_REASON_NCP_FAILURE;
   else if (c->last_reason != PPPOE_REASON_MTU_CHANGED &&
            !pppoe_fsm_terminating (c->lcp.state))
@@ -754,7 +757,9 @@ discovery_rx (vlib_main_t *vm, uword event)
               else if (protocol == PPPOE_IPV6CP_PROTOCOL)
                 pppoe_ncp_input (&c->ipv6cp, payload + 2, len - 2, now,
                                  discovery_ppp_send, c);
-              else if (!(payload[0] & 1) && (payload[1] & 1) &&
+              else if (protocol != PPP_PROTOCOL_ip4 &&
+                       protocol != PPP_PROTOCOL_ip6 &&
+                       !(payload[0] & 1) && (payload[1] & 1) &&
                        len - 2 <= c->lcp.local_mru)
                 discovery_protocol_reject (c, payload, len);
             }
@@ -988,8 +993,8 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
               if (c->lcp.state == PPPOE_LCP_FAILED ||
                   c->auth.state == PPPOE_AUTH_FAILED ||
                   discovery_network_sync (c) ||
-                  (c->ipcp.state == PPPOE_NCP_FAILED &&
-                   c->ipv6cp.state == PPPOE_NCP_FAILED))
+                  (pppoe_ncp_unavailable (c->ipcp.state) &&
+                   pppoe_ncp_unavailable (c->ipv6cp.state)))
                 {
                   discovery_begin_close (c, now);
                 }
@@ -1066,10 +1071,13 @@ discovery_interface_add_del (vnet_main_t *vnm, u32 sw_if_index, u32 is_add)
     {
       discovery_client_t *c = discovery_find (sw_if_index);
       client_config_entry_t *entry = config_find (sw_if_index);
-      if (c)
-        discovery_remove (c);
       if (entry)
         config_remove (entry);
+      if (c)
+        {
+          c->last_reason = PPPOE_REASON_ACCESS_DOWN;
+          discovery_remove (c);
+        }
     }
   return 0;
 }
@@ -1525,8 +1533,11 @@ client_status_emit (vlib_main_t *vm, const client_config_entry_t *entry,
           status.local_magic = clib_net_to_host_u32 (c->lcp.local_magic);
           status.peer_magic = clib_net_to_host_u32 (c->lcp.peer_magic);
         }
-      status.local_mru = c->lcp.local_mru;
-      status.peer_mru = c->lcp.peer_mru;
+      if (c->session_id)
+        {
+          status.local_mru = c->lcp.local_mru;
+          status.peer_mru = c->lcp.peer_mru;
+        }
       status.lcp_opened = c->lcp.state == PPPOE_LCP_OPENED;
       status.auth_complete = c->auth.state == PPPOE_AUTH_COMPLETE;
       status.network_sw_if_index = c->network.sw_if_index;

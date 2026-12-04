@@ -86,7 +86,10 @@ pppoe_auth_tick (pppoe_auth_t *auth, f64 now,
   if (auth->state == PPPOE_AUTH_COMPLETE)
     {
       if (auth->rechallenge_pending)
-        auth->state = PPPOE_AUTH_FAILED;
+        {
+          auth->state = PPPOE_AUTH_FAILED;
+          auth->rechallenge_pending = 0;
+        }
       return;
     }
 
@@ -152,6 +155,17 @@ pppoe_auth_input (pppoe_auth_t *auth, u16 protocol, const u8 *data,
       auth->state == PPPOE_AUTH_DOWN || auth->state == PPPOE_AUTH_FAILED)
     return;
 
+  /* Do not allow a queued late CHAP result or another challenge to
+   * revive an expired initial authentication or rechallenge. */
+  if (protocol == PPPOE_CHAP_PROTOCOL &&
+      (auth->state != PPPOE_AUTH_COMPLETE || auth->rechallenge_pending) &&
+      now >= auth->deadline)
+    {
+      auth->state = PPPOE_AUTH_FAILED;
+      auth->rechallenge_pending = 0;
+      return;
+    }
+
   u16 plen = ((u16) data[2] << 8) | data[3];
   if (plen < 4 || plen > len)
     return;
@@ -211,8 +225,9 @@ pppoe_auth_input (pppoe_auth_t *auth, u16 protocol, const u8 *data,
         }
       else
         {
+          /* Bound initial authentication from auth_start, even if the
+           * peer sends repeated Challenge packets without a result. */
           auth->state = PPPOE_AUTH_CHAP_RESULT;
-          auth->deadline = now + AUTH_TIMEOUT * AUTH_MAX_REQUESTS;
         }
     }
   else if ((auth->state == PPPOE_AUTH_CHAP_RESULT ||

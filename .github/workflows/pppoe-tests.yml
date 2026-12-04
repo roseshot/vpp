@@ -11,7 +11,8 @@ permissions:
 
 concurrency:
   group: pppoe-tests-${{ github.ref }}
-  cancel-in-progress: true
+  # Stabilization needs completed build/test results for running revisions.
+  cancel-in-progress: false
 
 jobs:
   pppoe:

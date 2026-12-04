@@ -17,6 +17,14 @@ typedef pppoe_fsm_state_t pppoe_ncp_state_t;
 #define PPPOE_NCP_OPENED PPPOE_FSM_OPENED
 #define PPPOE_NCP_FAILED PPPOE_FSM_FAILED
 
+/* A peer-terminated NCP is unavailable after its Ack window, but may
+ * negotiate again while LCP and the other family remain open. */
+static_always_inline int
+pppoe_ncp_unavailable (pppoe_ncp_state_t state)
+{
+  return state == PPPOE_NCP_FAILED || state == PPPOE_FSM_STOPPED;
+}
+
 typedef struct
 {
   pppoe_ncp_state_t state;
