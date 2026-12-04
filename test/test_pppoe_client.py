@@ -442,7 +442,14 @@ class TestPPPoEClient(VppTestCase):
                 self.assertEqual(
                     payload[6:28], b"\x09test-user\x0btest-secret"
                 )
-                auth_done = auth_packet(2, payload[3], b"\x00")
+                # Drop the first request's reply: RFC 1334 requires a new ID.
+                self.pg_enable_capture(self.pg_interfaces)
+                retry = wan.get_capture(1, timeout=5)[0]
+                retry_payload = bytes(retry[PPPoE].payload)
+                self.assertEqual(retry_payload[:3], b"\xc0\x23\x01")
+                self.assertNotEqual(retry_payload[3], payload[3])
+                self.assertEqual(retry_payload[4:], payload[4:])
+                auth_done = auth_packet(2, retry_payload[3], b"\x00")
             elif auth == 0xC223:
                 self.pg_send(wan, [local_ack])
                 challenge = b"test-challenge"
@@ -532,6 +539,40 @@ class TestPPPoEClient(VppTestCase):
             self.assertIn(name, addresses)
             self.assertIn("192.0.2.2", addresses)
             self.assertIn("client-mode", self.vapi.cli("show pppoe session"))
+
+            # RFC 1661: unsupported CCP is rejected, including its information.
+            unsupported = ncp_packet(0x80FD, 1, 114)
+            rejected = self.send_and_expect(wan, [unsupported], wan)[0]
+            reject_payload = bytes(rejected[PPPoE].payload)
+            self.assertEqual(reject_payload[:3], b"\xc0\x21\x08")
+            self.assertEqual(reject_payload[4:6], b"\x00\x0a")
+            self.assertEqual(reject_payload[6:12], bytes(unsupported[PPPoE].payload))
+            rejected2 = self.send_and_expect(wan, [unsupported], wan)[0]
+            self.assertNotEqual(bytes(rejected2[PPPoE].payload)[3], reject_payload[3])
+
+            if auth == 0xC223:
+                # A new challenge in the network phase must not withdraw
+                # either NCP or recreate the managed interface.
+                challenge = b"second-challenge"
+                ident = 14
+                request = auth_packet(
+                    1, ident, bytes([len(challenge)]) + challenge + b"ac"
+                )
+                response = self.send_and_expect(wan, [request], wan)[0]
+                digest = hashlib.md5(
+                    bytes([ident]) + b"test-secret" + challenge
+                ).digest()
+                response_payload = bytes(response[PPPoE].payload)
+                self.assertEqual(response_payload[:4], b"\xc2\x23\x02\x0e")
+                self.assertEqual(response_payload[6:23], b"\x10" + digest)
+                pending = self.vapi.pppoe_client_dump(sw_if_index=wan.sw_if_index)[0]
+                self.assertTrue(pending.ip4_up and pending.ip6_up)
+                self.assertEqual(pending.network_sw_if_index, row.network_sw_if_index)
+                self.pg_send(wan, [auth_packet(3, ident, b"OK")])
+                after = self.vapi.pppoe_client_dump(sw_if_index=wan.sw_if_index)[0]
+                self.assertTrue(after.auth_complete and after.ip4_up and after.ip6_up)
+                self.assertEqual(after.session_id, 77)
+                self.assertEqual(after.network_sw_if_index, row.network_sw_if_index)
 
             # Passive LCP Echo must work after the network phase opens.
             echo = self.send_and_expect(wan, [control(9, 117, b"\0" * 4)], wan)[0]
