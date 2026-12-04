@@ -4,6 +4,7 @@
 #include <pppoe/pppoe.h>
 #include <pppoe/pppoe_client_lcp.h>
 #include <pppoe/pppoe_client_auth.h>
+#include <pppoe/pppoe_client_ncp.h>
 #include <vppinfra/atomics.h>
 
 enum
@@ -50,6 +51,8 @@ typedef struct
   u8 *padr_tags;
   pppoe_lcp_t lcp;
   pppoe_auth_t auth;
+  pppoe_ncp_t ipcp;
+  pppoe_ncp_t ipv6cp;
 } discovery_client_t;
 
 /* Only thread 0 touches the pool and protocol state. Workers only consult
@@ -95,6 +98,8 @@ discovery_restart (discovery_client_t *c)
   c->state = DISC_WAIT_PADO;
   c->lcp.state = PPPOE_LCP_DOWN;
   pppoe_auth_reset (&c->auth);
+  pppoe_ncp_reset (&c->ipcp);
+  pppoe_ncp_reset (&c->ipv6cp);
   c->session_id = 0;
   c->attempts = 0;
   c->deadline = 0;
@@ -216,6 +221,29 @@ discovery_auth_sync (discovery_client_t *c, f64 now)
     pppoe_auth_start (&c->auth, c->lcp.peer_auth, now);
 }
 
+static void
+discovery_ncp_sync (discovery_client_t *c)
+{
+  if (c->lcp.state != PPPOE_LCP_OPENED ||
+      c->auth.state != PPPOE_AUTH_COMPLETE)
+    {
+      if (c->ipcp.state != PPPOE_NCP_DOWN)
+        pppoe_ncp_reset (&c->ipcp);
+      if (c->ipv6cp.state != PPPOE_NCP_DOWN)
+        pppoe_ncp_reset (&c->ipv6cp);
+      return;
+    }
+
+  if (c->ipcp.state == PPPOE_NCP_DOWN)
+    pppoe_ncp_start (&c->ipcp, PPPOE_IPCP_PROTOCOL, c->local);
+  if (c->ipv6cp.state == PPPOE_NCP_DOWN)
+    {
+      pppoe_ncp_start (&c->ipv6cp, PPPOE_IPV6CP_PROTOCOL, c->local);
+      if (c->lcp.local_mru < 1280 || c->lcp.peer_mru < 1280)
+        c->ipv6cp.state = PPPOE_NCP_FAILED;
+    }
+}
+
 /* Validate every tag before changing state. Retain only tags that RFC 2516
  * requires the client to echo in PADR.
  */
@@ -335,6 +363,17 @@ discovery_rx (vlib_main_t *vm, uword event)
                     protocol == PPPOE_CHAP_PROTOCOL))
             pppoe_auth_input (&c->auth, protocol, payload + 2, len - 2,
                                now, discovery_ppp_send, c);
+          else if (c->lcp.state == PPPOE_LCP_OPENED &&
+                   c->auth.state == PPPOE_AUTH_COMPLETE)
+            {
+              if (protocol == PPPOE_IPCP_PROTOCOL)
+                pppoe_ncp_input (&c->ipcp, payload + 2, len - 2, now,
+                                 discovery_ppp_send, c);
+              else if (protocol == PPPOE_IPV6CP_PROTOCOL)
+                pppoe_ncp_input (&c->ipv6cp, payload + 2, len - 2, now,
+                                 discovery_ppp_send, c);
+            }
+          discovery_ncp_sync (c);
         }
       goto done;
     }
@@ -432,6 +471,9 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
               pppoe_lcp_tick (&c->lcp, now, discovery_lcp_send, c);
               discovery_auth_sync (c, now);
               pppoe_auth_tick (&c->auth, now, discovery_ppp_send, c);
+              discovery_ncp_sync (c);
+              pppoe_ncp_tick (&c->ipcp, now, discovery_ppp_send, c);
+              pppoe_ncp_tick (&c->ipv6cp, now, discovery_ppp_send, c);
               if (c->lcp.state == PPPOE_LCP_FAILED ||
                   c->auth.state == PPPOE_AUTH_FAILED)
                 {
@@ -578,12 +620,14 @@ show_discovery (vlib_main_t *vm, unformat_input_t *input,
   discovery_client_t *c;
   const char *states[] = { "PADI", "PADR", "PADS (PPP pending)" };
   pool_foreach (c, clients)
-    vlib_cli_output (vm, "%U state %s peer %U session-id %u lcp %U auth %U",
+    vlib_cli_output (vm, "%U state %s peer %U session-id %u lcp %U auth %U ipcp %U ipv6cp %U",
                      format_vnet_sw_if_index_name, vnet_get_main (),
                      c->sw_if_index, states[c->state],
                      format_ethernet_address, c->peer, c->session_id,
                      format_pppoe_lcp_state, &c->lcp,
-                     format_pppoe_auth_state, &c->auth);
+                     format_pppoe_auth_state, &c->auth,
+                     format_pppoe_ncp_state, &c->ipcp,
+                     format_pppoe_ncp_state, &c->ipv6cp);
   return 0;
 }
 

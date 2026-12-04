@@ -180,7 +180,7 @@ class TestPPPoEClient(VppTestCase):
                 self.assertEqual(
                     payload[6:28], b"\x09test-user\x0btest-secret"
                 )
-                self.pg_send(wan, [auth_packet(2, payload[3], b"\x00")])
+                auth_done = auth_packet(2, payload[3], b"\x00")
             elif auth == 0xC223:
                 self.pg_send(wan, [local_ack])
                 challenge = b"test-challenge"
@@ -196,19 +196,65 @@ class TestPPPoEClient(VppTestCase):
                 self.assertEqual(payload[:4], b"\xc2\x23\x02\x0d")
                 self.assertEqual(payload[6:23], b"\x10" + digest)
                 self.assertEqual(payload[23:32], b"test-user")
-                self.pg_send(wan, [auth_packet(3, ident, b"OK")])
+                auth_done = auth_packet(3, ident, b"OK")
             else:
-                self.pg_send(wan, [local_ack])
+                auth_done = local_ack
+            ncp_packets = self.send_and_expect(wan, [auth_done], wan, n_rx=2)
+            requests = {
+                struct.unpack("!H", bytes(pkt[PPPoE].payload)[:2])[0]:
+                bytes(pkt[PPPoE].payload)
+                for pkt in ncp_packets
+            }
+            self.assertEqual(set(requests), {0x8021, 0x8057})
+
+            def ncp_packet(protocol, code, ident, body=b""):
+                return (
+                    Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8864)
+                    / PPPoE(sessionid=77)
+                    / PPP(proto=protocol)
+                    / Raw(struct.pack("!BBH", code, ident, 4 + len(body)) + body)
+                )
+
+            ipcp = requests[0x8021]
+            self.assertEqual(ipcp[2], 1)
+            self.assertEqual(ipcp[6:12], b"\x03\x06\x00\x00\x00\x00")
+            ip4_option = b"\x03\x06\xc0\x00\x02\x02"
+            new_req = self.send_and_expect(
+                wan, [ncp_packet(0x8021, 3, ipcp[3], ip4_option)], wan
+            )[0]
+            new_ipcp = bytes(new_req[PPPoE].payload)
+            self.assertEqual(new_ipcp[6:12], ip4_option)
+            self.assertNotEqual(new_ipcp[3], ipcp[3])
+            peer4 = b"\x03\x06\xc0\x00\x02\x01"
+            ip4_ack = self.send_and_expect(
+                wan, [ncp_packet(0x8021, 1, 111, peer4)], wan
+            )[0]
+            self.assertEqual(bytes(ip4_ack[PPPoE].payload)[2:12],
+                             b"\x02\x6f\x00\x0a" + peer4)
+            self.pg_send(wan, [ncp_packet(0x8021, 2, new_ipcp[3], ip4_option)])
+
+            ipv6cp = requests[0x8057]
+            self.assertEqual(ipv6cp[2], 1)
+            iid = ipv6cp[6:16]
+            peer6 = b"\x01\x0a\x02\x00\x00\x00\x00\x00\x00\x01"
+            ip6_ack = self.send_and_expect(
+                wan, [ncp_packet(0x8057, 1, 112, peer6)], wan
+            )[0]
+            self.assertEqual(bytes(ip6_ack[PPPoE].payload)[2:16],
+                             b"\x02\x70\x00\x0e" + peer6)
+            self.pg_send(wan, [ncp_packet(0x8057, 2, ipv6cp[3], iid)])
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
                 state = self.vapi.cli("show pppoe client discovery")
-                if "lcp Opened" in state and "auth Complete" in state:
+                if "ipcp Opened" in state and "ipv6cp Opened" in state:
                     break
                 time.sleep(0.05)
             self.assertIn("PADS (PPP pending)", state)
             self.assertIn("session-id 77", state)
             self.assertIn("lcp Opened", state)
             self.assertIn("auth Complete", state)
+            self.assertIn("ipcp Opened local 192.0.2.2 peer 192.0.2.1", state)
+            self.assertIn("ipv6cp Opened", state)
             self.assertNotIn("client-mode", self.vapi.cli("show pppoe session"))
         finally:
             self.vapi.cli(f"pppoe client discovery stop interface {wan.name}")
