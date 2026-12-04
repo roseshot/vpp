@@ -333,7 +333,7 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
   return 0;
 }
 
-VLIB_REGISTER_NODE (pppoe_client_discovery_process) = {
+VLIB_REGISTER_NODE (pppoe_client_discovery_process, static) = {
   .name = "pppoe-client-discovery-process",
   .function = discovery_process,
   .type = VLIB_NODE_TYPE_PROCESS,
@@ -370,6 +370,7 @@ discovery_command (vlib_main_t *vm, unformat_input_t *input,
   int start;
   discovery_client_t *c;
   vnet_hw_interface_t *hw;
+  pppoe_session_t *session;
 
   if (unformat (input, "start interface %U", unformat_vnet_sw_interface,
                 vnm, &sw_if_index))
@@ -395,6 +396,11 @@ discovery_command (vlib_main_t *vm, unformat_input_t *input,
 
   if (c || sw_if_index == pppoe_main.cp_if_index)
     return clib_error_return (0, "interface already in use by PPPoE");
+  pool_foreach (session, pppoe_main.sessions)
+    {
+      if (session->encap_if_index == sw_if_index)
+        return clib_error_return (0, "interface has a provisioned PPPoE session");
+    }
   hw = vnet_get_sup_hw_interface (vnm, sw_if_index);
   if (vnet_get_sw_interface (vnm, sw_if_index)->type !=
         VNET_SW_INTERFACE_TYPE_HARDWARE ||

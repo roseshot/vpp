@@ -9,7 +9,8 @@ pppoe_add_del_cp (u32 cp_if_index, u8 is_add)
 {
   pppoe_main_t *pem = &pppoe_main;
 
-  if (cp_if_index == 0)
+  if (cp_if_index == 0 ||
+      (is_add && pppoe_client_discovery_enabled (cp_if_index)))
     {
       return ~0;
     }
@@ -34,7 +35,6 @@ pppoe_add_del_cp_command_fn (vlib_main_t * vm,
 			     vlib_cli_command_t * cmd)
 {
   unformat_input_t _line_input, *line_input = &_line_input;
-  pppoe_main_t *pem = &pppoe_main;
   u8 is_add = 1;
   u8 cp_if_index_set = 0;
   u32 cp_if_index = 0;
@@ -66,17 +66,8 @@ pppoe_add_del_cp_command_fn (vlib_main_t * vm,
       goto done;
     }
 
-  vnet_feature_enable_disable ("device-input", "pppoe-input",
-			       cp_if_index, is_add, 0, 0);
-
-  if (is_add)
-    {
-      pem->cp_if_index = cp_if_index;
-    }
-  else
-    {
-      pem->cp_if_index = ~0;
-    }
+  if (pppoe_add_del_cp (cp_if_index, is_add))
+    error = clib_error_return (0, "invalid or client-owned control interface");
 
 done:
   unformat_free (line_input);

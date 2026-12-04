@@ -319,6 +319,9 @@ int vnet_pppoe_add_del_session
   if (!vnet_sw_interface_is_api_valid (vnm, a->encap_if_index))
     return VNET_API_ERROR_INVALID_SW_IF_INDEX;
 
+  if (a->is_add && pppoe_client_discovery_enabled (a->encap_if_index))
+    return VNET_API_ERROR_INVALID_VALUE;
+
   si = vnet_get_sw_interface (vnm, a->encap_if_index);
   hi = vnet_get_sup_hw_interface (vnm, a->encap_if_index);
   if (a->is_client &&

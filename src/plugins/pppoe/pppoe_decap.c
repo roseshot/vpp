@@ -148,7 +148,16 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
             }
 
 
-	  pppoe_lookup_1 (&pem->session_table, &cached_key, &cached_result,
+	  if (pppoe_client_discovery_enabled (
+                vnet_buffer (b0)->sw_if_index[VLIB_RX]))
+            {
+              result0.fields.session_index = ~0;
+              error0 = PPPOE_ERROR_NO_SUCH_SESSION;
+              next0 = PPPOE_INPUT_NEXT_DROP;
+              goto trace0;
+            }
+
+          pppoe_lookup_1 (&pem->session_table, &cached_key, &cached_result,
 			  h0->src_address, pppoe0->session_id,
 			  &key0, &bucket0, &result0);
           if (PREDICT_FALSE (result0.fields.session_index == ~0))
@@ -255,7 +264,16 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
 	      goto trace1;
             }
 
-	  pppoe_lookup_1 (&pem->session_table, &cached_key, &cached_result,
+	  if (pppoe_client_discovery_enabled (
+                vnet_buffer (b1)->sw_if_index[VLIB_RX]))
+            {
+              result1.fields.session_index = ~0;
+              error1 = PPPOE_ERROR_NO_SUCH_SESSION;
+              next1 = PPPOE_INPUT_NEXT_DROP;
+              goto trace1;
+            }
+
+          pppoe_lookup_1 (&pem->session_table, &cached_key, &cached_result,
 			  h1->src_address, pppoe1->session_id,
 			  &key1, &bucket1, &result1);
           if (PREDICT_FALSE (result1.fields.session_index == ~0))
@@ -393,7 +411,16 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
 	      goto trace00;
             }
 
-	  pppoe_lookup_1 (&pem->session_table, &cached_key, &cached_result,
+	  if (pppoe_client_discovery_enabled (
+                vnet_buffer (b0)->sw_if_index[VLIB_RX]))
+            {
+              result0.fields.session_index = ~0;
+              error0 = PPPOE_ERROR_NO_SUCH_SESSION;
+              next0 = PPPOE_INPUT_NEXT_DROP;
+              goto trace00;
+            }
+
+          pppoe_lookup_1 (&pem->session_table, &cached_key, &cached_result,
 			  h0->src_address, pppoe0->session_id,
 			  &key0, &bucket0, &result0);
           if (PREDICT_FALSE (result0.fields.session_index == ~0))

@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
+import struct
+import time
 import unittest
 
 from scapy.layers.l2 import Ether
-from scapy.layers.ppp import PPPoE, PPP
+from scapy.layers.ppp import PPPoE, PPPoED, PPP
+from scapy.packet import Raw
 from scapy.layers.inet import IP, UDP
 
 from framework import VppTestCase
@@ -30,6 +33,8 @@ class TestPPPoEClient(VppTestCase):
         try:
             self.assertTrue(name.startswith("pppoe_session"), name)
             self.assertIn("client-mode", self.vapi.cli("show pppoe session"))
+            self.vapi.cli(f"set interface ip address {name} 192.0.2.2/32")
+            self.vapi.cli(f"ip route add 198.51.100.1/32 via {name}")
 
             packet = (
                 Ether(src=wan.remote_mac, dst=wan.local_mac)
@@ -40,12 +45,87 @@ class TestPPPoEClient(VppTestCase):
             )
             received = self.send_and_expect(wan, [packet] * 5, lan)
             self.assertEqual(received[0][IP].dst, lan.remote_ip4)
+            reply = (
+                Ether(src=lan.remote_mac, dst=lan.local_mac)
+                / IP(src=lan.remote_ip4, dst="198.51.100.1")
+                / UDP(sport=5678, dport=1234)
+            )
+            encapsulated = self.send_and_expect(lan, [reply], wan)[0]
+            self.assertEqual(encapsulated[PPPoE].sessionid, 42)
+            self.assertEqual(encapsulated[Ether].dst, wan.remote_mac)
+            self.assertEqual(encapsulated[IP].dst, "198.51.100.1")
             wrong = packet.copy()
             wrong[Ether].dst = other.local_mac
             self.send_and_assert_no_replies(other, [wrong] * 5)
         finally:
-            self.vapi.cli(command + " del")
+            if name.startswith("pppoe_session"):
+                self.vapi.cli(f"ip route del 198.51.100.1/32 via {name}")
+                self.vapi.cli(f"set interface ip address {name} 192.0.2.2/32 del")
+                self.vapi.cli(command + " del")
         self.assertNotIn("client-mode", self.vapi.cli("show pppoe session"))
+
+    @staticmethod
+    def tag(tag_type, value=b""):
+        return struct.pack("!HH", tag_type, len(value)) + value
+
+    @staticmethod
+    def find_tag(packet, wanted):
+        data = bytes(packet[PPPoED].payload)
+        while len(data) >= 4:
+            tag_type, length = struct.unpack("!HH", data[:4])
+            data = data[4:]
+            if length > len(data):
+                break
+            if tag_type == wanted:
+                return data[:length]
+            data = data[length:]
+        raise AssertionError(f"missing discovery tag {wanted:#x}")
+
+    def test_native_discovery(self):
+        """PADI/PADO/PADR/PADS with Host-Uniq and AC-Cookie echo"""
+        self.create_pg_interfaces(range(1))
+        wan = self.pg0
+        wan.admin_up()
+        self.pg_enable_capture(self.pg_interfaces)
+        self.vapi.cli(f"pppoe client discovery start interface {wan.name}")
+        try:
+            padi = wan.get_capture(1, timeout=2)[0]
+            self.assertEqual(padi[PPPoED].code, 0x09)
+            token = self.find_tag(padi, 0x0103)
+            service = self.tag(0x0101)
+            host = self.tag(0x0103, token)
+            cookie = b"test-cookie"
+            relay = b"test-relay"
+            pado = (
+                Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8863)
+                / PPPoED(code=0x07, sessionid=0)
+                / Raw(
+                    service + host + self.tag(0x0102, b"test-ac")
+                    + self.tag(0x0104, cookie) + self.tag(0x0110, relay)
+                )
+            )
+            padr = self.send_and_expect(wan, [pado], wan)[0]
+            self.assertEqual(padr[PPPoED].code, 0x19)
+            self.assertEqual(self.find_tag(padr, 0x0103), token)
+            self.assertEqual(self.find_tag(padr, 0x0104), cookie)
+            self.assertEqual(self.find_tag(padr, 0x0110), relay)
+            pads = (
+                Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8863)
+                / PPPoED(code=0x65, sessionid=77)
+                / Raw(service + host + self.tag(0x0110, relay))
+            )
+            self.pg_send(wan, [pads])
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                state = self.vapi.cli("show pppoe client discovery")
+                if "session-id 77" in state:
+                    break
+                time.sleep(0.05)
+            self.assertIn("PADS (PPP pending)", state)
+            self.assertIn("session-id 77", state)
+            self.assertNotIn("client-mode", self.vapi.cli("show pppoe session"))
+        finally:
+            self.vapi.cli(f"pppoe client discovery stop interface {wan.name}")
 
 
 if __name__ == "__main__":
