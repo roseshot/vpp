@@ -21,8 +21,8 @@ ingress verifies the access interface and destination MAC. Legacy server
 session dumps deliberately exclude client sessions; use the CLI for now.
 Existing BNG control-plane dispatch remains unchanged.
 
-Native discovery is also available experimentally on a dedicated untagged
-Ethernet access interface:
+Native discovery and dialing have distinct control entry points on a dedicated
+untagged Ethernet access interface:
 
 ```
 pppoe client discovery start interface <ethernet-if>
@@ -30,8 +30,22 @@ show pppoe client discovery
 pppoe client discovery stop interface <ethernet-if>
 ```
 
-This sends PADI/PADR, matches Host-Uniq, echoes AC-Cookie and Relay-Session-ID,
-records a successful PADS, handles PADT, and retries using a VLIB process.
+Discovery is a bounded PADI/PADO probe. It records the first valid offer
+and peer MAC, does not send PADR, and never starts PPP or installs routes.
+The displayed offer is reusable for 15 seconds; after that it is marked
+expired. Multiple-AC selection is not implemented yet.
+
+```
+pppoe client dial start interface <ethernet-if>
+show pppoe client dial
+pppoe client dial stop interface <ethernet-if>
+```
+
+Dial promotes a fresh probe offer on the same interface, or sends a fresh
+PADI if none is available. It sends PADR, matches Host-Uniq, echoes
+AC-Cookie and Relay-Session-ID, records a successful PADS, handles PADT,
+and retries using a VLIB process. Probe and dial cannot concurrently own
+the same interface; discovery stop cannot stop an active dial.
 Discovery input is handed to the main thread with a bounded pending-buffer
 count. PADS starts the native LCP negotiation subset (RFC 1661). LCP requires
 an exact Configure-Ack of our request and acknowledgement of the peer's
@@ -39,7 +53,7 @@ request; it supports MRU, peer Magic-Number, Nak/Reject, bounded retries,
 Terminate-Request and Echo-Request/Reply with configurable failure detection. PAP and CHAP-MD5 can be negotiated when credentials are configured. Neither PADS nor LCP Opened authorizes IP
 forwarding. IPCP and IPv6CP negotiate independently after authentication,
 and publish the negotiated network-layer configuration on a managed PPPoE
-interface when each NCP opens. Do not combine the discovery command with a
+interface when each NCP opens. Do not combine probe or dial with a
 manually provisioned session on the same access interface.
 
 Next increments: complete LCP/auth/NCP event coverage, lifecycle failure
@@ -55,7 +69,7 @@ Chained-buffer padding handling and performance still require testing.
 For lab authentication only:
 
 ```
-pppoe client discovery start interface <ethernet-if> username <user> password <secret>
+pppoe client dial start interface <ethernet-if> username <user> password <secret>
 ```
 
 The username/password are not included in show output. CLI input may be

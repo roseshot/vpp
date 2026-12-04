@@ -26,6 +26,8 @@ typedef enum
   DISC_WAIT_PADO,
   DISC_WAIT_PADS,
   DISC_ESTABLISHED,
+  DISC_OFFER,
+  DISC_NO_OFFER,
 } discovery_state_t;
 
 typedef struct
@@ -42,6 +44,7 @@ typedef struct
 {
   u32 sw_if_index;
   discovery_state_t state;
+  u8 dial;
   u8 local[6];
   u8 peer[6];
   u64 host_uniq;
@@ -71,6 +74,7 @@ enum
   DISC_EVENT_KICK,
   DISC_MAX_PENDING = 128,
   DISC_MAX_PAYLOAD = 1494,
+  DISC_OFFER_LIFETIME = 15,
 };
 
 static discovery_client_t *
@@ -482,9 +486,13 @@ discovery_rx (vlib_main_t *vm, uword event)
       vec_free (c->padr_tags);
       c->padr_tags = tags;
       tags = 0;
-      c->state = DISC_WAIT_PADS;
+      /* A probe records an offer, but cannot allocate a session. Only an
+       * explicit dial request may progress to PADR.
+       */
+      c->state = c->dial ? DISC_WAIT_PADS : DISC_OFFER;
       c->attempts = 0;
-      c->deadline = 0;
+      c->deadline = c->dial ? 0 :
+        vlib_time_now (vm) + DISC_OFFER_LIFETIME;
     }
   else if (c->state == DISC_WAIT_PADS && ph->code == DISC_PADS &&
            sid && sid != 0xffff &&
@@ -568,6 +576,13 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
                 discovery_restart (c);
               continue;
             }
+          const u8 *mac = vnet_sw_interface_get_hw_address (
+            vnet_get_main (), c->sw_if_index);
+          if (clib_memcmp (mac, c->local, 6))
+            {
+              clib_memcpy_fast (c->local, mac, 6);
+              discovery_restart (c);
+            }
           if (c->state == DISC_ESTABLISHED)
             {
               pppoe_lcp_tick (&c->lcp, now, discovery_lcp_send, c);
@@ -588,10 +603,19 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
                 }
               continue;
             }
+          if (c->state == DISC_OFFER || c->state == DISC_NO_OFFER)
+            continue;
           if (c->deadline > now)
             continue;
           if (c->attempts >= 4)
-            discovery_restart (c);
+            {
+              if (!c->dial)
+                {
+                  c->state = DISC_NO_OFFER;
+                  continue;
+                }
+              discovery_restart (c);
+            }
           discovery_send (vm, c, c->state == DISC_WAIT_PADO ?
                                  DISC_PADI : DISC_PADR);
           c->attempts++;
@@ -632,8 +656,7 @@ discovery_interface_add_del (vnet_main_t *vnm, u32 sw_if_index, u32 is_add)
 VNET_SW_INTERFACE_ADD_DEL_FUNCTION (discovery_interface_add_del);
 
 static clib_error_t *
-discovery_command (vlib_main_t *vm, unformat_input_t *input,
-                   vlib_cli_command_t *cmd)
+client_command (vlib_main_t *vm, unformat_input_t *input, u8 dial)
 {
   vnet_main_t *vnm = vnet_get_main ();
   u32 sw_if_index = ~0;
@@ -658,15 +681,19 @@ discovery_command (vlib_main_t *vm, unformat_input_t *input,
     {
       if (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
         return clib_error_return (0, "unexpected stop options");
-      if (!c)
-        return clib_error_return (0, "discovery is not configured");
+      if (!c || c->dial != dial)
+        return clib_error_return (0, "%s is not configured",
+                                  dial ? "dial" : "discovery");
       if (c->state == DISC_ESTABLISHED)
         discovery_send (vm, c, DISC_PADT);
       discovery_remove (c);
       return 0;
     }
 
-  if (c || sw_if_index == pppoe_main.cp_if_index)
+  /* A dial can promote a probe on the same access interface. A probe
+   * must never interrupt an existing dial or take ownership from BNG.
+   */
+  if ((c && (!dial || c->dial)) || sw_if_index == pppoe_main.cp_if_index)
     return clib_error_return (0, "interface already in use by PPPoE");
   pool_foreach (session, pppoe_main.sessions)
     {
@@ -679,6 +706,9 @@ discovery_command (vlib_main_t *vm, unformat_input_t *input,
       hw->hw_class_index != ethernet_hw_interface_class.index ||
       vec_len (hw->hw_address) != 6)
     return clib_error_return (0, "untagged Ethernet interface required");
+
+  if (!dial && unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    return clib_error_return (0, "discovery does not accept dial options");
 
   pppoe_auth_t auth = { 0 };
   u8 default_route = 0;
@@ -712,8 +742,19 @@ discovery_command (vlib_main_t *vm, unformat_input_t *input,
       return clib_error_return (0, "expected username and password (1..255 bytes)");
     }
 
-  pool_get_zero (clients, c);
-  c->network.sw_if_index = ~0;
+  /* Reuse only a recent offer from an unchanged access link. Otherwise
+   * a standalone dial runs its own discovery, with a new Host-Uniq.
+   */
+  u8 reuse_offer = c && c->state == DISC_OFFER &&
+                   c->deadline > vlib_time_now (vm) &&
+                   vnet_sw_interface_is_up (vnm, sw_if_index) &&
+                   !clib_memcmp (c->local, hw->hw_address, 6);
+  if (!c)
+    {
+      pool_get_zero (clients, c);
+      c->network.sw_if_index = ~0;
+    }
+  c->dial = dial;
   c->network.default_route = default_route;
   c->auth = auth;
   c->lcp.auth_supported = !!vec_len (auth.username);
@@ -721,7 +762,14 @@ discovery_command (vlib_main_t *vm, unformat_input_t *input,
   c->lcp.echo_failures = echo_failures;
   c->sw_if_index = sw_if_index;
   clib_memcpy_fast (c->local, hw->hw_address, 6);
-  discovery_restart (c);
+  if (reuse_offer)
+    {
+      c->state = DISC_WAIT_PADS;
+      c->attempts = 0;
+      c->deadline = 0;
+    }
+  else
+    discovery_restart (c);
   vlib_worker_thread_barrier_sync (vm);
   vec_validate_init_empty (pppoe_main.discovery_by_sw_if_index, sw_if_index,
                            ~0);
@@ -735,10 +783,32 @@ discovery_command (vlib_main_t *vm, unformat_input_t *input,
   return 0;
 }
 
+static clib_error_t *
+discovery_command (vlib_main_t *vm, unformat_input_t *input,
+                   vlib_cli_command_t *cmd)
+{
+  return client_command (vm, input, 0);
+}
+
+static clib_error_t *
+dial_command (vlib_main_t *vm, unformat_input_t *input,
+              vlib_cli_command_t *cmd)
+{
+  return client_command (vm, input, 1);
+}
+
 VLIB_CLI_COMMAND (pppoe_client_discovery_command, static) = {
   .path = "pppoe client discovery",
-  .short_help = "pppoe client discovery start|stop interface <if> [username <user> password <secret>] [default-route] [echo-interval <seconds>] [echo-failures <count>]",
+  .short_help = "pppoe client discovery start|stop interface <if>",
   .function = discovery_command,
+};
+
+VLIB_CLI_COMMAND (pppoe_client_dial_command, static) = {
+  .path = "pppoe client dial",
+  .short_help = "pppoe client dial start|stop interface <if> "
+                "[username <user> password <secret>] [default-route] "
+                "[echo-interval <seconds>] [echo-failures <count>]",
+  .function = dial_command,
 };
 
 static clib_error_t *
@@ -746,9 +816,36 @@ show_discovery (vlib_main_t *vm, unformat_input_t *input,
                 vlib_cli_command_t *cmd)
 {
   discovery_client_t *c;
-  const char *states[] = { "PADI", "PADR", "PADS (PPP pending)" };
+  const char *states[] = { "PADI", "PADR", "PADS", "Offer", "No-offer" };
   pool_foreach (c, clients)
     {
+      if (c->dial)
+        continue;
+      if (c->state == DISC_OFFER)
+        vlib_cli_output (vm, "%U state %s peer %U",
+                         format_vnet_sw_if_index_name, vnet_get_main (),
+                         c->sw_if_index,
+                         c->deadline > vlib_time_now (vm) ?
+                           "Offer" : "Offer-expired",
+                         format_ethernet_address, c->peer);
+      else
+        vlib_cli_output (vm, "%U state %s",
+                         format_vnet_sw_if_index_name, vnet_get_main (),
+                         c->sw_if_index, states[c->state]);
+    }
+  return 0;
+}
+
+static clib_error_t *
+show_dial (vlib_main_t *vm, unformat_input_t *input,
+           vlib_cli_command_t *cmd)
+{
+  discovery_client_t *c;
+  const char *states[] = { "PADI", "PADR", "PADS", "Offer", "No-offer" };
+  pool_foreach (c, clients)
+    {
+      if (!c->dial)
+        continue;
       vlib_cli_output (vm, "%U state %s peer %U session-id %u lcp %U auth %U ipcp %U ipv6cp %U",
                      format_vnet_sw_if_index_name, vnet_get_main (),
                      c->sw_if_index, states[c->state],
@@ -772,4 +869,10 @@ VLIB_CLI_COMMAND (show_pppoe_client_discovery, static) = {
   .path = "show pppoe client discovery",
   .short_help = "show pppoe client discovery",
   .function = show_discovery,
+};
+
+VLIB_CLI_COMMAND (show_pppoe_client_dial, static) = {
+  .path = "show pppoe client dial",
+  .short_help = "show pppoe client dial",
+  .function = show_dial,
 };

@@ -83,8 +83,8 @@ class TestPPPoEClient(VppTestCase):
         raise AssertionError(f"missing discovery tag {wanted:#x}")
 
     def test_native_discovery(self):
-        """Discovery and LCP without authentication"""
-        self.native_discovery()
+        """Probe without allocating a session, then explicitly dial"""
+        self.native_discovery(probe=True)
 
     def test_native_pap(self):
         """Discovery, LCP and PAP authentication"""
@@ -94,7 +94,7 @@ class TestPPPoEClient(VppTestCase):
         """Discovery, LCP and CHAP-MD5 (requires a VNET MD5 engine)"""
         self.native_discovery(0xC223)
 
-    def native_discovery(self, auth=0):
+    def native_discovery(self, auth=0, probe=False):
         self.create_pg_interfaces(range(2))
         wan, lan = self.pg_interfaces
         wan.admin_up()
@@ -102,10 +102,13 @@ class TestPPPoEClient(VppTestCase):
         lan.config_ip4()
         lan.resolve_arp()
         self.pg_enable_capture(self.pg_interfaces)
-        start = f"pppoe client discovery start interface {wan.name} echo-interval 0"
+        start = f"pppoe client dial start interface {wan.name} echo-interval 0"
         if auth:
             start += " username test-user password test-secret"
-        self.vapi.cli(start)
+        if probe:
+            self.vapi.cli(f"pppoe client discovery start interface {wan.name}")
+        else:
+            self.vapi.cli(start)
         try:
             padi = wan.get_capture(1, timeout=2)[0]
             self.assertEqual(padi[PPPoED].code, 0x09)
@@ -122,7 +125,21 @@ class TestPPPoEClient(VppTestCase):
                     + self.tag(0x0104, cookie) + self.tag(0x0110, relay)
                 )
             )
-            padr = self.send_and_expect(wan, [pado], wan)[0]
+            if probe:
+                # A PADO alone must not trigger PADR or PPP negotiation.
+                self.send_and_assert_no_replies(wan, [pado])
+                state = self.vapi.cli("show pppoe client discovery")
+                self.assertIn("state Offer", state)
+                self.assertIn(wan.remote_mac.lower(), state.lower())
+                self.assertNotIn(wan.name, self.vapi.cli("show pppoe client dial"))
+                self.assertNotIn("client-mode", self.vapi.cli("show pppoe session"))
+                self.pg_enable_capture(self.pg_interfaces)
+                self.vapi.cli(start)
+                padr = wan.get_capture(1, timeout=2)[0]
+                self.assertNotIn(wan.name,
+                                 self.vapi.cli("show pppoe client discovery"))
+            else:
+                padr = self.send_and_expect(wan, [pado], wan)[0]
             self.assertEqual(padr[PPPoED].code, 0x19)
             self.assertEqual(self.find_tag(padr, 0x0103), token)
             self.assertEqual(self.find_tag(padr, 0x0104), cookie)
@@ -153,7 +170,7 @@ class TestPPPoEClient(VppTestCase):
 
             # Incorrect identifier must not advance the local FSM.
             self.pg_send(wan, [control(2, (local_id + 1) & 0xff, options)])
-            state = self.vapi.cli("show pppoe client discovery")
+            state = self.vapi.cli("show pppoe client dial")
             self.assertNotIn("lcp Opened", state)
             peer_options = b"\x01\x04\x05\xd4"
             if auth == 0xC023:
@@ -248,11 +265,11 @@ class TestPPPoEClient(VppTestCase):
             self.pg_send(wan, [ncp_packet(0x8057, 2, ipv6cp[3], iid)])
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
-                state = self.vapi.cli("show pppoe client discovery")
+                state = self.vapi.cli("show pppoe client dial")
                 if "ipcp Opened" in state and "ipv6cp Opened" in state:
                     break
                 time.sleep(0.05)
-            self.assertIn("PADS (PPP pending)", state)
+            self.assertIn("state PADS", state)
             self.assertIn("session-id 77", state)
             self.assertIn("lcp Opened", state)
             self.assertIn("auth Complete", state)
@@ -296,7 +313,7 @@ class TestPPPoEClient(VppTestCase):
             self.pg_send(wan, [padt])
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
-                state = self.vapi.cli("show pppoe client discovery")
+                state = self.vapi.cli("show pppoe client dial")
                 if "network-interface" not in state:
                     break
                 time.sleep(0.05)
@@ -304,7 +321,10 @@ class TestPPPoEClient(VppTestCase):
             self.assertNotIn("client-mode", self.vapi.cli("show pppoe session"))
             self.assertNotIn(name, self.vapi.cli("show interface address"))
         finally:
-            self.vapi.cli(f"pppoe client discovery stop interface {wan.name}")
+            if wan.name in self.vapi.cli("show pppoe client dial"):
+                self.vapi.cli(f"pppoe client dial stop interface {wan.name}")
+            elif wan.name in self.vapi.cli("show pppoe client discovery"):
+                self.vapi.cli(f"pppoe client discovery stop interface {wan.name}")
 
 
 if __name__ == "__main__":
