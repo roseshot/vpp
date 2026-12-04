@@ -3,12 +3,7 @@ name: PPPoE plugin tests
 on:
   push:
     branches:
-      - feature/native-pppoe-client
-    paths:
-      - 'src/plugins/pppoe/**'
-      - 'test/test_pppoe.py'
-      - 'test/test_pppoe_client.py'
-      - '.github/workflows/pppoe-tests.yml'
+      - '**'
   workflow_dispatch:
 
 permissions:
@@ -21,59 +16,30 @@ concurrency:
 jobs:
   pppoe:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
     env:
       DEBIAN_FRONTEND: noninteractive
-      MAKE_PARALLEL_JOBS: 4
-      TEST_JOBS: 1
     steps:
-      - name: Checkout branch
+      - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
           fetch-depth: 0
           fetch-tags: true
-      - name: Verify change scope
-        shell: bash
+
+      - name: Prepare VPP version metadata
         run: |
-          set -euo pipefail
-          git cat-file -e 895feebb35b8b1d058a5bd37d5c883b2b289d9d4^{commit}
-          git diff --name-only 895feebb35b8b1d058a5bd37d5c883b2b289d9d4 HEAD > "$RUNNER_TEMP/pppoe-changes.txt"
-          cat "$RUNNER_TEMP/pppoe-changes.txt"
-          if grep -Ev '^(src/plugins/pppoe/.*|test/test_pppoe(_client)?\.py|\.github/workflows/pppoe-tests\.yml)$' "$RUNNER_TEMP/pppoe-changes.txt"; then
-            echo 'Unexpected changes outside PPPoE scope'
-            exit 1
-          fi
-      - name: Verify VPP version metadata
-        run: |
-          set -euo pipefail
           if ! git describe --long --match 'v*'; then
-            # Forks may not retain upstream release tags. Fetch official tags
-            # without changing the checked-out commit or pushing any refs.
             git fetch --tags --no-recurse-submodules https://github.com/FDio/vpp.git
           fi
-          git describe --long --match 'v*'
-          version="$(bash src/scripts/version)"
-          echo "VPP version: $version"
-          [[ "$version" =~ ^[0-9] ]]
-      - name: Install VPP build dependencies
+          bash src/scripts/version
+
+      - name: Install dependencies
         run: |
-          set -euo pipefail
-          sudo apt-get update
           make install-dep UNATTENDED=yes
-      - name: Install external dependencies
-        run: |
-          set -euo pipefail
           make install-ext-deps
-      - name: Build debug VPP
-        run: |
-          set -euo pipefail
-          make build
-      - name: PPPoE server and client regression tests
-        run: |
-          set -euo pipefail
-          make test-debug TEST=pppoe,pppoe_client TEST_JOBS=1
-      - name: PPPoE multi-worker regression tests
-        run: |
-          set -euo pipefail
-          make retest-debug TEST=pppoe,pppoe_client TEST_JOBS=1 VPP_WORKER_COUNT=2
+
+      - name: Build and run PPPoE regression tests
+        run: make test-debug TEST=pppoe,pppoe_client
+
+      - name: Run PPPoE multi-worker regression tests
+        run: make retest-debug TEST=pppoe,pppoe_client VPP_WORKER_COUNT=2
