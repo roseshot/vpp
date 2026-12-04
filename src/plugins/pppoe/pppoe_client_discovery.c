@@ -63,6 +63,7 @@ typedef struct
   u64 host_uniq;
   u16 session_id;
   u8 attempts;
+  u8 reject_id;
   f64 deadline;
   u8 *padr_tags;
   discovery_offer_t *offers;
@@ -338,6 +339,23 @@ discovery_lcp_send (void *ctx, const u8 *data, u16 len)
   return discovery_ppp_send (ctx, PPPOE_LCP_PROTOCOL, data, len);
 }
 
+/* RFC 1661 section 5.7: reject unknown PPP protocols only after LCP opens.
+ * The rejected payload includes the two-byte protocol field and is bounded
+ * by the peer MRU, including the four-byte LCP header. */
+static void
+discovery_protocol_reject (discovery_client_t *c, const u8 *payload,
+                           u16 len)
+{
+  u8 *packet = 0;
+  u16 n = clib_min (len, c->lcp.peer_mru - 4);
+  u16 total = n + 4;
+  u8 header[4] = { 8, ++c->reject_id, total >> 8, total & 0xff };
+  vec_add (packet, header, sizeof (header));
+  vec_add (packet, payload, n);
+  discovery_lcp_send (c, packet, total);
+  vec_free (packet);
+}
+
 static void
 discovery_auth_sync (discovery_client_t *c, f64 now)
 {
@@ -565,6 +583,9 @@ discovery_rx (vlib_main_t *vm, uword event)
               discovery_ncp_sync (c);
               switch (c->lcp.rejected_protocol)
                 {
+                case PPPOE_LCP_PROTOCOL:
+                  c->lcp.state = PPPOE_LCP_FAILED;
+                  break;
                 case PPPOE_IPCP_PROTOCOL:
                   c->ipcp.state = PPPOE_NCP_FAILED;
                   break;
@@ -595,6 +616,9 @@ discovery_rx (vlib_main_t *vm, uword event)
               else if (protocol == PPPOE_IPV6CP_PROTOCOL)
                 pppoe_ncp_input (&c->ipv6cp, payload + 2, len - 2, now,
                                  discovery_ppp_send, c);
+              else if (!(payload[0] & 1) && (payload[1] & 1) &&
+                       len - 2 <= c->lcp.local_mru)
+                discovery_protocol_reject (c, payload, len);
             }
           discovery_ncp_sync (c);
           if (discovery_network_sync (c))
@@ -792,9 +816,11 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
             }
           discovery_send (vm, c, c->state == DISC_WAIT_PADO ?
                                  DISC_PADI : DISC_PADR);
-          c->attempts++;
-          c->deadline = now + 3;
-        }
+          /* RFC 2516 section 8: double the PADI/PADR wait on retries.
+            * attempts is bounded to four before restarting discovery. */
+           c->deadline = now + (3U << c->attempts);
+           c->attempts++;
+         }
     }
   return 0;
 }
