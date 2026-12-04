@@ -21,11 +21,11 @@ typedef struct
 {
   pppoe_ncp_state_t state;
   u16 protocol;
+  u16 peer_mru;
   u8 id;
+  u8 code_reject_id;
   u8 attempts;
   u8 request_sent;
-  u8 local_acked;
-  u8 peer_acked;
   /* IPv4 address (4 bytes) or IPv6 interface identifier (8 bytes). */
   u8 local[8];
   u8 peer[8];
