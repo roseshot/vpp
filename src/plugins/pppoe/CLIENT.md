@@ -76,9 +76,7 @@ in the hardware budget). The tag must be echoed in both PADO and PADS;
 otherwise LCP stays at 1492. LCP MRU negotiation is bounded by that result.
 No access MTU is changed automatically. If access capacity falls during an
 extended session, the link closes and redials. Full-size echo path testing
-and real AC interoperability remain pending. These two configuration options
-are currently CLI-only; the existing binary config message replaces the
-configuration with default service and payload settings.
+and real AC interoperability remain pending. Both options are available in CLI and the existing binary config message.
 Discovery input is handed to the main thread with a bounded pending-buffer
 count. PADS starts the native LCP negotiation subset (RFC 1661). LCP requires
 an exact Configure-Ack of our request and acknowledgement of the peer's
@@ -111,7 +109,7 @@ protocols receive a CHAP-MD5 suggestion when credentials are configured.
 After five consecutive Configure-Naks, unacceptable peer options are
 rejected; persistent Magic-Number collisions fail the link rather than
 rejecting an option we also request. Max-Failure currently uses the RFC
-default; making the restart/failure limits configurable remains pending.
+default, configurable with the other negotiation limits.
 
 LCP termination uses Closing/Stopping and Closed/Stopped transitions.
 The client withdraws network forwarding before local Terminate-Request,
@@ -122,7 +120,7 @@ PADT ends the session immediately, without sending further PPP packets.
 Operator disconnect disables redial; failure or peer termination redials.
 
 Remaining work: complete RFC 1661 administrative/lower-layer event
-coverage, configurable Restart/Max-Terminate/Max-Configure/Max-Failure,
+coverage,
 remaining NCP option coverage, lifecycle failure testing and interoperability
 tests. The shared FSM covers active negotiation and LCP termination;
 final session teardown remains owned by the discovery process. New protocol
@@ -217,6 +215,30 @@ negotiation succeeded. Poll the dump for session and per-family forwarding
 state. The dump filter is the access interface, or all-ones for all
 interfaces. The dump includes runtime/configured AC selection, current
 session ID, MRUs, negotiated network addresses and control counters.
+The existing client config message accepts service_name, max_payload,
+restart_time (1..60 seconds), max_configure, max_terminate and max_failure
+(1..255). Zero negotiation limits in the API select RFC defaults 3/10/2/5.
+CLI accepts restart-time, max-configure, max-terminate and max-failure.
+The shared LCP/NCP restart and configure limits persist across resets;
+Max-Terminate applies to LCP and Max-Failure to LCP Naks and IPv6CP IID
+negotiation. Discovery and authentication retain their own retry policy.
+The client details message also reports the requested service, payload
+limits, local/peer Magic-Numbers, negotiated DNS, last discovery error,
+closing flag and last observed retry/termination cause. DNS addresses are
+zero unless IPCP forwarding is enabled.
+
+Subscribe using want_pppoe_client_events with the access interface or ~0.
+pppoe_client_event reports changes in runtime state, session identity,
+closing/authentication/forwarding and negotiated IP addresses; removal
+produces a final runtime=false snapshot. A subscription is scoped to an
+API connection and cleaned up when it disconnects. The main-thread
+process coalesces changes within an iteration and never blocks on a full
+API queue. Events are best effort, not a reliable transition log; take a
+dump after subscribing and resynchronize as necessary. The sequence is
+global, so gaps may also be due to interface filtering. No credentials
+are returned in any event or dump. Client API CRCs may change while this
+implementation is under development; no parallel v2 messages are used.
+
 No username or password is included in details. Config requests use
 length-delimited credential bytes and have API trace/replay disabled;
 this does not protect client-side logging, external transport, CLI

@@ -163,8 +163,10 @@ void
 pppoe_ncp_reset (pppoe_ncp_t *ncp)
 {
   u8 id = ncp->id;
+  pppoe_fsm_limits_t limits = ncp->limits;
   clib_memset (ncp, 0, sizeof (*ncp));
   ncp->id = id;
+  ncp->limits = limits;
 }
 
 void
@@ -195,7 +197,7 @@ pppoe_ncp_tick (pppoe_ncp_t *ncp, f64 now, pppoe_auth_send_fn send,
   if (ncp->state == PPPOE_NCP_DOWN || ncp->state == PPPOE_NCP_OPENED ||
       ncp->state == PPPOE_NCP_FAILED || ncp->deadline > now)
     return;
-  if (ncp->attempts >= PPPOE_FSM_MAX_CONFIGURE)
+  if (ncp->attempts >= ncp->limits.max_configure)
     {
       ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_TO_EXPIRED);
       return;
@@ -209,7 +211,7 @@ pppoe_ncp_tick (pppoe_ncp_t *ncp, f64 now, pppoe_auth_send_fn send,
   ncp->request_sent = ncp_send (ncp, send, ctx, NCP_CONF_REQ, ncp->id,
                                option, len);
   ncp->attempts++;
-  ncp->deadline = now + PPPOE_FSM_RESTART_TIME;
+  ncp->deadline = now + ncp->limits.restart_time;
 }
 
 static void
@@ -249,6 +251,7 @@ ncp_peer_request (pppoe_ncp_t *ncp, u8 id, const u8 *data, u16 len,
       ncp->id++;
       ncp->deadline = now;
       ncp->iid_missing_nak = 0;
+      ncp->nak_count = 0;
     }
   /* A successfully transmitted Ack is the RCR+ event. */
   u8 acked = 0;
@@ -256,7 +259,8 @@ ncp_peer_request (pppoe_ncp_t *ncp, u8 id, const u8 *data, u16 len,
     ncp_send (ncp, send, ctx, NCP_CONF_REJ, id, reject, vec_len (reject));
   else if (ncp->protocol == PPPOE_IPV6CP_PROTOCOL && (!seen || bad_value))
     {
-      if ((!seen && ncp->iid_missing_nak) ||
+      if (ncp->nak_count >= ncp->limits.max_failure ||
+          (!seen && ncp->iid_missing_nak) ||
           (seen && !ncp_value_valid (ncp, peer) &&
            !ncp_value_valid (ncp, ncp->local)))
         {
@@ -270,6 +274,7 @@ ncp_peer_request (pppoe_ncp_t *ncp, u8 id, const u8 *data, u16 len,
       ncp_suggest_iid (ncp, suggested + 2, peer);
       if (ncp_send (ncp, send, ctx, NCP_CONF_NAK, id, suggested, 10))
         {
+          ncp->nak_count++;
           clib_memcpy_fast (ncp->last_iid_nak, suggested + 2, 8);
           if (!seen)
             ncp->iid_missing_nak = 1;
@@ -283,6 +288,7 @@ ncp_peer_request (pppoe_ncp_t *ncp, u8 id, const u8 *data, u16 len,
   else if (ncp_send (ncp, send, ctx, NCP_CONF_ACK, id, data, len))
     {
       clib_memcpy_fast (ncp->peer, peer, n);
+      ncp->nak_count = 0;
       acked = 1;
     }
   ncp->state = pppoe_fsm_event (ncp->state, acked ? PPPOE_FSM_RCR_GOOD :

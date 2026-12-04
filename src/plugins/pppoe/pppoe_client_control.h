@@ -2,6 +2,7 @@
 #pragma once
 
 #include <vlib/vlib.h>
+#include <pppoe/pppoe_client_fsm.h>
 
 typedef struct
 {
@@ -19,10 +20,13 @@ typedef struct
   pppoe_client_ac_t ac;
   u32 echo_interval;
   u32 echo_failures;
+  pppoe_fsm_limits_t limits;
   u8 default_route;
 } pppoe_client_config_t;
 
-#define PPPOE_CLIENT_CONFIG_DEFAULTS { .echo_interval = 10, .echo_failures = 3 }
+#define PPPOE_CLIENT_CONFIG_DEFAULTS                                            \
+  { .echo_interval = 10, .echo_failures = 3,                                      \
+    .limits = PPPOE_FSM_LIMITS_DEFAULTS }
 
 /* Main-thread control interface. Configuration is copied on success.
  * Dial selectors override the configured selector for this connection only.
@@ -54,6 +58,23 @@ typedef enum
   PPPOE_STATUS_OFFER_EXPIRED,
 } pppoe_client_status_state_t;
 
+typedef enum
+{
+  PPPOE_CLIENT_REASON_NONE,
+  PPPOE_CLIENT_REASON_OPERATOR,
+  PPPOE_CLIENT_REASON_PADT,
+  PPPOE_CLIENT_REASON_PEER_TERMINATE,
+  PPPOE_CLIENT_REASON_ACCESS_DOWN,
+  PPPOE_CLIENT_REASON_ACCESS_CHANGED,
+  PPPOE_CLIENT_REASON_DISCOVERY_ERROR,
+  PPPOE_CLIENT_REASON_DISCOVERY_TIMEOUT,
+  PPPOE_CLIENT_REASON_LCP_FAILURE,
+  PPPOE_CLIENT_REASON_AUTH_FAILURE,
+  PPPOE_CLIENT_REASON_NCP_FAILURE,
+  PPPOE_CLIENT_REASON_NETWORK_FAILURE,
+  PPPOE_CLIENT_REASON_MTU_CHANGED,
+} pppoe_client_reason_t;
+
 typedef struct
 {
   u32 sw_if_index, network_sw_if_index;
@@ -62,10 +83,21 @@ typedef struct
   u32 echo_interval, echo_failures;
   pppoe_client_ac_t configured_ac, requested_ac, selected_ac;
   u16 session_id, local_mru, peer_mru;
+  const u8 *service_name;
+  u16 requested_payload, advertised_payload, max_mru, last_error_tag;
+  u64 discovery_errors;
+  pppoe_fsm_limits_t limits;
+  u32 local_magic, peer_magic;
+  u8 dns[2][4];
+  u8 closing;
+  pppoe_client_reason_t last_reason;
   u8 lcp_opened, auth_complete, ip4_up, ip6_up;
   u8 local_ip4[4], peer_ip4[4], local_ip6[16];
   u64 padi_tx, pado_rx, padr_tx, pads_rx, padt_tx, padt_rx, ppp_tx, ppp_rx;
 } pppoe_client_status_t;
+
+/* Main-thread, nonblocking API event publication. */
+void pppoe_client_api_event (const pppoe_client_status_t *status);
 
 typedef void (*pppoe_client_status_cb_t) (const pppoe_client_status_t *status,
                                          void *ctx);

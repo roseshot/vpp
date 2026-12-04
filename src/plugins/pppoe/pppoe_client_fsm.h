@@ -40,6 +40,20 @@ typedef enum
 #define PPPOE_FSM_MAX_FAILURE 5
 #define PPPOE_FSM_RESTART_TIME 3
 
+typedef struct
+{
+  u16 restart_time;
+  u8 max_configure;
+  u8 max_terminate;
+  u8 max_failure;
+} pppoe_fsm_limits_t;
+
+#define PPPOE_FSM_LIMITS_DEFAULTS                                                \
+  { .restart_time = PPPOE_FSM_RESTART_TIME,                                      \
+    .max_configure = PPPOE_FSM_MAX_CONFIGURE,                                    \
+    .max_terminate = PPPOE_FSM_MAX_TERMINATE,                                    \
+    .max_failure = PPPOE_FSM_MAX_FAILURE }
+
 static_always_inline int
 pppoe_fsm_local_acked (pppoe_fsm_state_t state)
 {

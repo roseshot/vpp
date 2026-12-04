@@ -20,6 +20,8 @@ typedef pppoe_fsm_state_t pppoe_ncp_state_t;
 typedef struct
 {
   pppoe_ncp_state_t state;
+  pppoe_fsm_limits_t limits;
+  u8 nak_count;
   u16 protocol;
   u16 peer_mru;
   u8 id;

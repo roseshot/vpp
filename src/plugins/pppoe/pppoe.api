@@ -115,6 +115,8 @@ define pppoe_add_del_cp_reply
  * and AC names are byte strings with explicit lengths. Neither credential
  * is included in details. echo_interval 0 disables active LCP probing;
  * echo_failures must be 1..255. Defaults in the CLI are 10 and 3.
+ * max_payload is 0/1492/1500. Zero restart_time/max_configure/
+ * max_terminate/max_failure selects 3/10/2/5 respectively.
  */
 dont_trace autoreply define pppoe_client_config
 {
@@ -133,6 +135,13 @@ dont_trace autoreply define pppoe_client_config
   vl_api_mac_address_t ac_mac;
   u16 ac_name_len;
   u8 ac_name[1490];
+  u16 service_name_len;
+  u8 service_name[1456];
+  u16 max_payload;
+  u16 restart_time;
+  u8 max_configure;
+  u8 max_terminate;
+  u8 max_failure;
 };
 
 /** Start or stop a probe (PADI/PADO only). */
@@ -179,6 +188,24 @@ enum pppoe_client_state : u8
   PPPOE_CLIENT_STATE_OFFER = 4,
   PPPOE_CLIENT_STATE_NO_OFFER = 5,
   PPPOE_CLIENT_STATE_OFFER_EXPIRED = 6,
+};
+
+/** Last observed close/retry cause, not a protocol error code. */
+enum pppoe_client_reason : u8
+{
+  PPPOE_CLIENT_REASON_NONE = 0,
+  PPPOE_CLIENT_REASON_OPERATOR = 1,
+  PPPOE_CLIENT_REASON_PADT = 2,
+  PPPOE_CLIENT_REASON_PEER_TERMINATE = 3,
+  PPPOE_CLIENT_REASON_ACCESS_DOWN = 4,
+  PPPOE_CLIENT_REASON_ACCESS_CHANGED = 5,
+  PPPOE_CLIENT_REASON_DISCOVERY_ERROR = 6,
+  PPPOE_CLIENT_REASON_DISCOVERY_TIMEOUT = 7,
+  PPPOE_CLIENT_REASON_LCP_FAILURE = 8,
+  PPPOE_CLIENT_REASON_AUTH_FAILURE = 9,
+  PPPOE_CLIENT_REASON_NCP_FAILURE = 10,
+  PPPOE_CLIENT_REASON_NETWORK_FAILURE = 11,
+  PPPOE_CLIENT_REASON_MTU_CHANGED = 12,
 };
 
 /** Filter on access sw_if_index, or ~0 for all clients/probes. */
@@ -241,6 +268,65 @@ define pppoe_client_details
   u64 padt_rx;
   u64 ppp_tx;
   u64 ppp_rx;
+  u16 service_name_len;
+  u8 service_name[1456];
+  u16 requested_payload;
+  u16 advertised_payload;
+  u16 max_mru;
+  u16 restart_time;
+  u8 max_configure;
+  u8 max_terminate;
+  u8 max_failure;
+  u32 local_magic;
+  u32 peer_magic;
+  vl_api_ip4_address_t primary_dns;
+  vl_api_ip4_address_t secondary_dns;
+  u16 last_error_tag;
+  u64 discovery_errors;
+  bool closing;
+  vl_api_pppoe_client_reason_t last_reason;
+};
+
+/** Subscribe to runtime state changes for one access interface, or ~0.
+ * The subscription is per API connection; re-enabling replaces its filter.
+ * Notifications are best effort and may coalesce transitions. Use dump
+ * after subscribing and to resynchronize after a lost notification.
+ */
+service {
+  rpc want_pppoe_client_events returns want_pppoe_client_events_reply
+    events pppoe_client_event;
+};
+
+autoreply define want_pppoe_client_events
+{
+  u32 client_index;
+  u32 context;
+  bool enable_disable;
+  vl_api_interface_index_t sw_if_index [default=0xffffffff];
+};
+
+/** Unsolicited runtime snapshot. runtime=false also reports removal. */
+define pppoe_client_event
+{
+  u32 client_index;
+  u64 sequence;
+  vl_api_interface_index_t sw_if_index;
+  vl_api_interface_index_t network_sw_if_index;
+  vl_api_pppoe_client_state_t state;
+  vl_api_pppoe_client_reason_t last_reason;
+  bool configured;
+  bool runtime;
+  bool dial;
+  bool closing;
+  u16 session_id;
+  u16 last_error_tag;
+  bool lcp_opened;
+  bool auth_complete;
+  bool ip4_up;
+  bool ip6_up;
+  vl_api_ip4_address_t local_ip4;
+  vl_api_ip4_address_t peer_ip4;
+  vl_api_ip6_address_t local_ip6;
 };
 
 /** All distinct offers for a probe, in arrival order. The filter is the

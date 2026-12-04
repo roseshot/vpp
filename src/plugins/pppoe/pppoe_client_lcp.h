@@ -25,6 +25,7 @@ typedef pppoe_fsm_state_t pppoe_lcp_state_t;
 typedef struct
 {
   pppoe_lcp_state_t state;
+  pppoe_fsm_limits_t limits;
   u8 id;
   u8 code_reject_id;
   u8 terminate_id;

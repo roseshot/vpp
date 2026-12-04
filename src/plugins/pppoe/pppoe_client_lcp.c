@@ -173,6 +173,7 @@ void
 pppoe_lcp_start (pppoe_lcp_t *lcp)
 {
   u8 id = lcp->id + 1;
+  pppoe_fsm_limits_t limits = lcp->limits;
   u8 auth_supported = lcp->auth_supported;
   u16 max_mru = lcp->max_mru;
   u32 magic_seed = lcp->magic_seed;
@@ -181,6 +182,7 @@ pppoe_lcp_start (pppoe_lcp_t *lcp)
   u32 echo_failures = lcp->echo_failures;
   clib_memset (lcp, 0, sizeof (*lcp));
   lcp->id = id;
+  lcp->limits = limits;
   lcp->auth_supported = auth_supported;
   lcp->echo_interval = echo_interval;
   lcp->echo_failures = echo_failures;
@@ -220,7 +222,7 @@ pppoe_lcp_tick (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
       if (lcp->deadline > now)
         return;
       if (lcp->state == PPPOE_FSM_STOPPING ||
-          lcp->attempts >= PPPOE_FSM_MAX_TERMINATE)
+          lcp->attempts >= lcp->limits.max_terminate)
         {
           lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_TO_EXPIRED);
           return;
@@ -228,7 +230,7 @@ pppoe_lcp_tick (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
       if (lcp_send_packet (send, ctx, LCP_TERM_REQ, lcp->terminate_id, 0, 0))
         lcp->terminate_sent = 1;
       lcp->attempts++;
-      lcp->deadline = now + PPPOE_FSM_RESTART_TIME;
+      lcp->deadline = now + lcp->limits.restart_time;
       return;
     }
   if (pppoe_fsm_terminated (lcp->state))
@@ -261,7 +263,7 @@ pppoe_lcp_tick (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
   if (lcp->state == PPPOE_LCP_DOWN || lcp->state == PPPOE_LCP_FAILED ||
       lcp->deadline > now)
     return;
-  if (lcp->attempts >= PPPOE_FSM_MAX_CONFIGURE)
+  if (lcp->attempts >= lcp->limits.max_configure)
     {
       lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_TO_EXPIRED);
       return;
@@ -273,7 +275,7 @@ pppoe_lcp_tick (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
   lcp->request_sent = lcp_send_packet (send, ctx, LCP_CONF_REQ, lcp->id,
                                       options, n);
   lcp->attempts++;
-  lcp->deadline = now + PPPOE_FSM_RESTART_TIME;
+  lcp->deadline = now + lcp->limits.restart_time;
 }
 
 /* Validate complete option TLVs before sending any response. Reject options
@@ -352,7 +354,7 @@ lcp_peer_request (pppoe_lcp_t *lcp, u8 id, const u8 *data, u16 len,
     lcp_send_packet (send, ctx, LCP_CONF_REJ, id, reject, vec_len (reject));
   else if (vec_len (nak))
     {
-      if (lcp->nak_count >= PPPOE_FSM_MAX_FAILURE)
+      if (lcp->nak_count >= lcp->limits.max_failure)
         {
           /* Do not reject Magic-Number while requesting it ourselves.
            * Persistent collisions instead fail the link. */
@@ -447,7 +449,7 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
       if (lcp->state == PPPOE_FSM_STOPPING)
         {
           lcp->attempts = 0;
-          lcp->deadline = now + PPPOE_FSM_RESTART_TIME;
+          lcp->deadline = now + lcp->limits.restart_time;
         }
       break;
     case LCP_CODE_REJ:

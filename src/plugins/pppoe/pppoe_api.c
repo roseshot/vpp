@@ -167,6 +167,13 @@ vl_api_pppoe_client_config_t_handler (vl_api_pppoe_client_config_t *mp)
     .default_route = mp->default_route,
     .echo_interval = mp->echo_interval,
     .echo_failures = mp->echo_failures,
+    .max_payload = mp->max_payload,
+    .limits = {
+      .restart_time = mp->restart_time ? mp->restart_time : PPPOE_FSM_RESTART_TIME,
+      .max_configure = mp->max_configure ? mp->max_configure : PPPOE_FSM_MAX_CONFIGURE,
+      .max_terminate = mp->max_terminate ? mp->max_terminate : PPPOE_FSM_MAX_TERMINATE,
+      .max_failure = mp->max_failure ? mp->max_failure : PPPOE_FSM_MAX_FAILURE,
+    },
   };
   int rv = 0;
   if (!vnet_sw_interface_is_api_valid (vnet_get_main (), mp->sw_if_index))
@@ -176,10 +183,15 @@ vl_api_pppoe_client_config_t_handler (vl_api_pppoe_client_config_t *mp)
       vlib_get_main (), mp->sw_if_index, 0, 1));
   else
     {
-      rv = client_api_decode_ac (&cfg.ac, mp->ac_mac_set, mp->ac_mac,
-                                 mp->ac_name_len, mp->ac_name);
+      if (mp->service_name_len > sizeof (mp->service_name))
+        rv = VNET_API_ERROR_INVALID_VALUE;
+      else
+        rv = client_api_decode_ac (&cfg.ac, mp->ac_mac_set, mp->ac_mac,
+                                   mp->ac_name_len, mp->ac_name);
       if (!rv)
         {
+          if (mp->service_name_len)
+            vec_add (cfg.service_name, mp->service_name, mp->service_name_len);
           if (mp->username_len)
             vec_add (cfg.username, mp->username, mp->username_len);
           if (mp->password_len)
@@ -192,6 +204,7 @@ vl_api_pppoe_client_config_t_handler (vl_api_pppoe_client_config_t *mp)
   vec_free (cfg.password);
   vec_free (cfg.username);
   vec_free (cfg.ac.name);
+  vec_free (cfg.service_name);
   client_api_wipe (mp->password, sizeof (mp->password));
   REPLY_MACRO_END (VL_API_PPPOE_CLIENT_CONFIG_REPLY);
 }
@@ -270,7 +283,17 @@ client_api_details (const pppoe_client_status_t *s, void *arg)
   _ (local_mru); _ (peer_mru); _ (lcp_opened); _ (auth_complete);
   _ (ip4_up); _ (ip6_up); _ (padi_tx); _ (pado_rx); _ (padr_tx);
   _ (pads_rx); _ (padt_tx); _ (padt_rx); _ (ppp_tx); _ (ppp_rx);
+  _ (requested_payload); _ (advertised_payload); _ (max_mru);
+  _ (local_magic); _ (peer_magic); _ (last_error_tag); _ (discovery_errors);
+  _ (closing);
 #undef _
+  rmp->last_reason = (vl_api_pppoe_client_reason_t) s->last_reason;
+  rmp->restart_time = s->limits.restart_time;
+  rmp->max_configure = s->limits.max_configure;
+  rmp->max_terminate = s->limits.max_terminate;
+  rmp->max_failure = s->limits.max_failure;
+  clib_memcpy_fast (rmp->primary_dns, s->dns[0], 4);
+  clib_memcpy_fast (rmp->secondary_dns, s->dns[1], 4);
   rmp->configured_ac_mac_set = s->configured_ac.mac_set;
   rmp->requested_ac_mac_set = s->requested_ac.mac_set;
   clib_memcpy_fast (rmp->configured_ac_mac, s->configured_ac.mac, 6);
@@ -287,6 +310,7 @@ client_api_details (const pppoe_client_status_t *s, void *arg)
   _ (configured_ac_name, s->configured_ac.name);
   _ (requested_ac_name, s->requested_ac.name);
   _ (ac_name, s->selected_ac.name);
+  _ (service_name, s->service_name);
 #undef _
   clib_memcpy_fast (rmp->local_ip4, s->local_ip4, 4);
   clib_memcpy_fast (rmp->peer_ip4, s->peer_ip4, 4);
@@ -336,6 +360,75 @@ vl_api_pppoe_client_offer_dump_t_handler (vl_api_pppoe_client_offer_dump_t *mp)
   if (ctx.reg)
     pppoe_client_offer_walk (vlib_get_main (), mp->sw_if_index,
                              client_api_offer_details, &ctx);
+}
+
+/* Subscriptions are main-thread owned and scoped to the API connection.
+ * Never wait for an event consumer to make room in its queue. */
+static uword *client_event_subscriptions;
+static u64 client_event_sequence;
+
+static clib_error_t *
+client_event_reap (u32 client_index)
+{
+  hash_unset (client_event_subscriptions, client_index);
+  return 0;
+}
+
+VL_MSG_API_REAPER_FUNCTION (client_event_reap);
+
+static void
+vl_api_want_pppoe_client_events_t_handler (vl_api_want_pppoe_client_events_t *mp)
+{
+  pppoe_main_t *pem = &pppoe_main;
+  vl_api_want_pppoe_client_events_reply_t *rmp;
+  int rv = 0;
+  if (mp->enable_disable)
+    {
+      if (mp->sw_if_index != ~0 &&
+          !vnet_sw_interface_is_api_valid (vnet_get_main (), mp->sw_if_index))
+        rv = VNET_API_ERROR_INVALID_SW_IF_INDEX;
+      else if (vl_api_client_index_to_registration (mp->client_index))
+        hash_set (client_event_subscriptions, mp->client_index, mp->sw_if_index);
+    }
+  else
+    hash_unset (client_event_subscriptions, mp->client_index);
+  REPLY_MACRO_END (VL_API_WANT_PPPOE_CLIENT_EVENTS_REPLY);
+}
+
+void
+pppoe_client_api_event (const pppoe_client_status_t *s)
+{
+  ASSERT (vlib_get_thread_index () == 0);
+  uword client_index, filter;
+  u64 sequence = ++client_event_sequence;
+  hash_foreach (client_index, filter, client_event_subscriptions,
+  ({
+    if (filter != (u32) ~0 && filter != s->sw_if_index)
+      continue;
+    vl_api_registration_t *reg =
+      vl_api_client_index_to_registration (client_index);
+    if (!reg || !vl_api_can_send_msg (reg))
+      continue;
+    vl_api_pppoe_client_event_t *rmp =
+      vl_msg_api_alloc_or_null (sizeof (*rmp));
+    if (!rmp)
+      continue;
+    clib_memset (rmp, 0, sizeof (*rmp));
+    rmp->_vl_msg_id = VL_API_PPPOE_CLIENT_EVENT + pppoe_main.msg_id_base;
+    rmp->client_index = client_index;
+    rmp->sequence = sequence;
+    rmp->state = (vl_api_pppoe_client_state_t) s->state;
+    rmp->last_reason = (vl_api_pppoe_client_reason_t) s->last_reason;
+#define _(f) rmp->f = s->f
+    _ (sw_if_index); _ (network_sw_if_index); _ (configured); _ (runtime);
+    _ (dial); _ (closing); _ (session_id); _ (last_error_tag);
+    _ (lcp_opened); _ (auth_complete); _ (ip4_up); _ (ip6_up);
+#undef _
+    clib_memcpy_fast (rmp->local_ip4, s->local_ip4, 4);
+    clib_memcpy_fast (rmp->peer_ip4, s->peer_ip4, 4);
+    clib_memcpy_fast (rmp->local_ip6, s->local_ip6, 16);
+    vl_api_send_msg_end (reg, rmp);
+  }));
 }
 
 #include <pppoe/pppoe.api.c>

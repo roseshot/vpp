@@ -96,6 +96,8 @@ class TestPPPoEClient(VppTestCase):
             username_len=9, username=b"test-user",
             password_len=11, password=b"test-secret",
             ac_name_len=7, ac_name=b"test-ac",
+            service_name_len=8, service_name=b"internet", max_payload=1500,
+            restart_time=2, max_configure=6, max_terminate=3, max_failure=4,
         )
         try:
             details = self.vapi.pppoe_client_dump(sw_if_index=index)
@@ -106,15 +108,30 @@ class TestPPPoEClient(VppTestCase):
             self.assertEqual(row.network_sw_if_index, 0xffffffff)
             self.assertEqual(bytes(row.configured_ac_name)[:row.configured_ac_name_len],
                              b"test-ac")
+            self.assertEqual(bytes(row.service_name)[:row.service_name_len], b"internet")
+            self.assertEqual(row.requested_payload, 1500)
+            self.assertEqual((row.restart_time, row.max_configure,
+                              row.max_terminate, row.max_failure), (2, 6, 3, 4))
             self.assertFalse(hasattr(row, "password"))
             self.assertFalse(hasattr(row, "username"))
             self.assertEqual(self.vapi.pppoe_client_dump(
                 sw_if_index=other.sw_if_index), [])
+            self.vapi.want_pppoe_client_events(enable_disable=True, sw_if_index=index)
+            self.addCleanup(self.vapi.want_pppoe_client_events, enable_disable=False)
+            self.vapi.collect_events()
             self.vapi.pppoe_client_discover(sw_if_index=index)
+            event = self.vapi.wait_for_event(2, "pppoe_client_event")
+            self.assertEqual(event.sw_if_index, index)
+            self.assertTrue(event.runtime)
+            self.assertFalse(event.dial)
             row = self.vapi.pppoe_client_dump(sw_if_index=index)[0]
             self.assertTrue(row.runtime)
             self.assertFalse(row.dial)
             self.vapi.pppoe_client_discover(sw_if_index=index, stop=True)
+            removed = self.vapi.wait_for_event(2, "pppoe_client_event")
+            self.assertFalse(removed.runtime)
+            self.assertGreater(removed.sequence, event.sequence)
+            self.vapi.want_pppoe_client_events(enable_disable=False)
             self.vapi.pppoe_client_dial(
                 sw_if_index=index, ac_name_len=8, ac_name=b"override"
             )
@@ -675,6 +692,10 @@ class TestPPPoEClient(VppTestCase):
             self.assertTrue(row.lcp_opened and row.auth_complete)
             self.assertTrue(row.ip4_up and row.ip6_up)
             self.assertEqual(str(row.local_ip4), "192.0.2.2")
+            self.assertEqual(str(row.primary_dns), "192.0.2.53")
+            self.assertEqual(str(row.secondary_dns), "0.0.0.0")
+            self.assertEqual(row.local_magic, struct.unpack("!I", local_magic)[0])
+            self.assertEqual(row.peer_magic, struct.unpack("!I", peer_magic)[0])
             self.assertEqual(str(row.peer_ip4), "192.0.2.1")
             self.assertNotEqual(row.network_sw_if_index, 0xffffffff)
             self.assertGreaterEqual(row.pads_rx, 1)
