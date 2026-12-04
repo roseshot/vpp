@@ -140,11 +140,11 @@ VLIB_NODE_FN (pppoe_cp_dispatch_node) (vlib_main_t * vm,
 
           if (pppoe_client_discovery_enabled (rx_sw_if_index0))
             {
-              /* This access interface is owned by the native control plane.
-               * PPP session control is not implemented yet.
-               */
-              next0 = h0->type ==
-                        clib_host_to_net_u16 (ETHERNET_TYPE_PPPOE_DISCOVERY) ?
+              /* The native control plane validates peer, SID and protocol. */
+              next0 = (h0->type ==
+                         clib_host_to_net_u16 (ETHERNET_TYPE_PPPOE_DISCOVERY) ||
+                       h0->type ==
+                         clib_host_to_net_u16 (ETHERNET_TYPE_PPPOE_SESSION)) ?
                         PPPOE_CP_NEXT_CLIENT_DISCOVERY : PPPOE_CP_NEXT_DROP;
               if (next0 == PPPOE_CP_NEXT_DROP)
                 error0 = PPPOE_ERROR_CONTROL_PLANE;

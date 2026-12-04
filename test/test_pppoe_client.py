@@ -114,15 +114,47 @@ class TestPPPoEClient(VppTestCase):
                 / PPPoED(code=0x65, sessionid=77)
                 / Raw(service + host + self.tag(0x0110, relay))
             )
-            self.pg_send(wan, [pads])
+            req = self.send_and_expect(wan, [pads], wan)[0]
+            self.assertEqual(req[PPPoE].sessionid, 77)
+            # Read the LCP bytes directly; Scapy can dissect LCP into
+            # different classes depending on the installed version.
+            lcp = bytes(req[PPPoE].payload)
+            self.assertEqual(lcp[:2], b"\xc0\x21")
+            self.assertEqual(lcp[2], 1)
+            local_id = lcp[3]
+            length = struct.unpack("!H", lcp[4:6])[0]
+            options = lcp[6:2 + length]
+
+            def control(code, ident, payload=b""):
+                return (
+                    Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8864)
+                    / PPPoE(sessionid=77)
+                    / PPP(proto=0xC021)
+                    / Raw(struct.pack("!BBH", code, ident, 4 + len(payload)) + payload)
+                )
+
+            # Incorrect identifier must not advance the local FSM.
+            self.pg_send(wan, [control(2, (local_id + 1) & 0xff, options)])
+            state = self.vapi.cli("show pppoe client discovery")
+            self.assertNotIn("lcp Opened", state)
+            peer_options = b"\x01\x04\x05\xd4"
+            ack = self.send_and_expect(
+                wan, [control(1, 101, peer_options)], wan
+            )[0]
+            self.assertEqual(
+                bytes(ack[PPPoE].payload)[:10],
+                b"\xc0\x21\x02\x65\x00\x08" + peer_options,
+            )
+            self.pg_send(wan, [control(2, local_id, options)])
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
                 state = self.vapi.cli("show pppoe client discovery")
-                if "session-id 77" in state:
+                if "lcp Opened" in state:
                     break
                 time.sleep(0.05)
             self.assertIn("PADS (PPP pending)", state)
             self.assertIn("session-id 77", state)
+            self.assertIn("lcp Opened", state)
             self.assertNotIn("client-mode", self.vapi.cli("show pppoe session"))
         finally:
             self.vapi.cli(f"pppoe client discovery stop interface {wan.name}")

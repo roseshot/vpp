@@ -2,6 +2,7 @@
 /* Native RFC 2516 discovery; PPP negotiation is a separate state machine. */
 
 #include <pppoe/pppoe.h>
+#include <pppoe/pppoe_client_lcp.h>
 #include <vppinfra/atomics.h>
 
 enum
@@ -46,6 +47,7 @@ typedef struct
   u8 attempts;
   f64 deadline;
   u8 *padr_tags;
+  pppoe_lcp_t lcp;
 } discovery_client_t;
 
 /* Only thread 0 touches the pool and protocol state. Workers only consult
@@ -89,6 +91,7 @@ discovery_restart (discovery_client_t *c)
 {
   vec_free (c->padr_tags);
   c->state = DISC_WAIT_PADO;
+  c->lcp.state = PPPOE_LCP_DOWN;
   c->session_id = 0;
   c->attempts = 0;
   c->deadline = 0;
@@ -149,6 +152,47 @@ discovery_send (vlib_main_t *vm, discovery_client_t *c, u8 code)
 
 done:
   vec_free (tags);
+}
+
+/* Session control uses the same Ethernet access interface, but not the IP
+ * forwarding adjacency. No session is published during LCP negotiation.
+ */
+static int
+discovery_lcp_send (void *ctx, const u8 *data, u16 len)
+{
+  discovery_client_t *c = ctx;
+  vlib_main_t *vm = vlib_get_main ();
+  vnet_main_t *vnm = vnet_get_main ();
+  u32 bi;
+  u32 length = sizeof (ethernet_header_t) + sizeof (pppoe_header_t) + len;
+  if (!vnet_sw_interface_is_api_valid (vnm, c->sw_if_index) ||
+      !vnet_sw_interface_is_admin_up (vnm, c->sw_if_index) ||
+      len > c->lcp.peer_mru ||
+      length > vlib_buffer_get_default_data_size (vm) ||
+      vlib_buffer_alloc (vm, &bi, 1) != 1)
+    return 0;
+
+  vlib_buffer_t *b = vlib_get_buffer (vm, bi);
+  b->current_data = 0;
+  b->current_length = length;
+  vnet_buffer (b)->sw_if_index[VLIB_RX] = 0;
+  vnet_buffer (b)->sw_if_index[VLIB_TX] = c->sw_if_index;
+  ethernet_header_t *eth = vlib_buffer_get_current (b);
+  clib_memcpy_fast (eth->src_address, c->local, 6);
+  clib_memcpy_fast (eth->dst_address, c->peer, 6);
+  eth->type = clib_host_to_net_u16 (ETHERNET_TYPE_PPPOE_SESSION);
+  pppoe_header_t *ph = (void *) (eth + 1);
+  ph->ver_type = PPPOE_VER_TYPE;
+  ph->code = 0;
+  ph->session_id = clib_host_to_net_u16 (c->session_id);
+  ph->length = clib_host_to_net_u16 (len + 2);
+  ph->ppp_proto = clib_host_to_net_u16 (PPPOE_LCP_PROTOCOL);
+  clib_memcpy_fast (ph + 1, data, len);
+  vlib_frame_t *f = vnet_get_frame_to_sw_interface (vnm, c->sw_if_index);
+  ((u32 *) vlib_frame_vector_args (f))[0] = bi;
+  f->n_vectors = 1;
+  vnet_put_frame_to_sw_interface (vnm, c->sw_if_index, f);
+  return 1;
 }
 
 /* Validate every tag before changing state. Retain only tags that RFC 2516
@@ -239,8 +283,7 @@ discovery_rx (vlib_main_t *vm, uword event)
       b->current_length < sizeof (*eth) + sizeof (*ph) ||
       (b->flags & VLIB_BUFFER_NEXT_PRESENT))
     goto done;
-  if (eth->type != clib_host_to_net_u16 (ETHERNET_TYPE_PPPOE_DISCOVERY) ||
-      clib_memcmp (eth->dst_address, c->local, 6) ||
+  if (clib_memcmp (eth->dst_address, c->local, 6) ||
       (eth->src_address[0] & 1))
     goto done;
 
@@ -249,6 +292,22 @@ discovery_rx (vlib_main_t *vm, uword event)
   sid = clib_net_to_host_u16 (ph->session_id);
   if (ph->ver_type != PPPOE_VER_TYPE || len > DISC_MAX_PAYLOAD ||
       len > b->current_length - sizeof (*eth) - sizeof (*ph))
+    goto done;
+
+  if (eth->type == clib_host_to_net_u16 (ETHERNET_TYPE_PPPOE_SESSION))
+    {
+      if (c->state == DISC_ESTABLISHED && !ph->code &&
+          sid == c->session_id && len >= 2 &&
+          !clib_memcmp (eth->src_address, c->peer, 6))
+        {
+          const u8 *payload = (const u8 *) (ph + 1);
+          if (payload[0] == 0xc0 && payload[1] == 0x21)
+            pppoe_lcp_input (&c->lcp, payload + 2, len - 2,
+                             vlib_time_now (vm), discovery_lcp_send, c);
+        }
+      goto done;
+    }
+  if (eth->type != clib_host_to_net_u16 (ETHERNET_TYPE_PPPOE_DISCOVERY))
     goto done;
 
   if (c->state == DISC_WAIT_PADO && ph->code == DISC_PADO && !sid &&
@@ -270,7 +329,8 @@ discovery_rx (vlib_main_t *vm, uword event)
       c->session_id = sid;
       c->state = DISC_ESTABLISHED;
       vec_free (c->padr_tags);
-      /* Do not create an IP forwarding session until PPP reaches Opened. */
+      pppoe_lcp_start (&c->lcp);
+      /* IP forwarding remains disabled until NCP succeeds. */
     }
   else if (c->state == DISC_ESTABLISHED && ph->code == DISC_PADT &&
            sid == c->session_id &&
@@ -336,7 +396,18 @@ discovery_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
       f64 now = vlib_time_now (vm);
       pool_foreach (c, clients)
         {
-          if (c->state == DISC_ESTABLISHED || c->deadline > now)
+          if (c->state == DISC_ESTABLISHED)
+            {
+              pppoe_lcp_tick (&c->lcp, now, discovery_lcp_send, c);
+              if (c->lcp.state == PPPOE_LCP_FAILED)
+                {
+                  discovery_send (vm, c, DISC_PADT);
+                  discovery_restart (c);
+                  c->deadline = now + 3;
+                }
+              continue;
+            }
+          if (c->deadline > now)
             continue;
           if (c->attempts >= 4)
             discovery_restart (c);
@@ -454,10 +525,11 @@ show_discovery (vlib_main_t *vm, unformat_input_t *input,
   discovery_client_t *c;
   const char *states[] = { "PADI", "PADR", "PADS (PPP pending)" };
   pool_foreach (c, clients)
-    vlib_cli_output (vm, "%U state %s peer %U session-id %u",
+    vlib_cli_output (vm, "%U state %s peer %U session-id %u lcp %U",
                      format_vnet_sw_if_index_name, vnet_get_main (),
                      c->sw_if_index, states[c->state],
-                     format_ethernet_address, c->peer, c->session_id);
+                     format_ethernet_address, c->peer, c->session_id,
+                     format_pppoe_lcp_state, &c->lcp);
   return 0;
 }
 
