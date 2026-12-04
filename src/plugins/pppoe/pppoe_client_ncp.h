@@ -7,15 +7,15 @@
 #define PPPOE_IPCP_PROTOCOL 0x8021
 #define PPPOE_IPV6CP_PROTOCOL 0x8057
 
-typedef enum
-{
-  PPPOE_NCP_DOWN,
-  PPPOE_NCP_REQ_SENT,
-  PPPOE_NCP_ACK_RCVD,
-  PPPOE_NCP_ACK_SENT,
-  PPPOE_NCP_OPENED,
-  PPPOE_NCP_FAILED,
-} pppoe_ncp_state_t;
+#include <pppoe/pppoe_client_fsm.h>
+
+typedef pppoe_fsm_state_t pppoe_ncp_state_t;
+#define PPPOE_NCP_DOWN PPPOE_FSM_DOWN
+#define PPPOE_NCP_REQ_SENT PPPOE_FSM_REQ_SENT
+#define PPPOE_NCP_ACK_RCVD PPPOE_FSM_ACK_RCVD
+#define PPPOE_NCP_ACK_SENT PPPOE_FSM_ACK_SENT
+#define PPPOE_NCP_OPENED PPPOE_FSM_OPENED
+#define PPPOE_NCP_FAILED PPPOE_FSM_FAILED
 
 typedef struct
 {
