@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   pppoe:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
       DEBIAN_FRONTEND: noninteractive
@@ -37,8 +37,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git cat-file -e e5be95828309405621593977835d55fe3ad0130d^{commit}
-          git diff --name-only e5be95828309405621593977835d55fe3ad0130d HEAD > "$RUNNER_TEMP/pppoe-changes.txt"
+          git cat-file -e 895feebb35b8b1d058a5bd37d5c883b2b289d9d4^{commit}
+          git diff --name-only 895feebb35b8b1d058a5bd37d5c883b2b289d9d4 HEAD > "$RUNNER_TEMP/pppoe-changes.txt"
           cat "$RUNNER_TEMP/pppoe-changes.txt"
           if grep -Ev '^(src/plugins/pppoe/.*|test/test_pppoe(_client)?\.py|\.github/workflows/pppoe-tests\.yml)$' "$RUNNER_TEMP/pppoe-changes.txt"; then
             echo 'Unexpected changes outside PPPoE scope'
