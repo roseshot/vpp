@@ -34,6 +34,13 @@ typedef struct
   u16 local_mru;
   u16 peer_mru;
   u32 peer_magic;
+  u16 rejected_protocol;
+  u8 echo_id;
+  u8 echo_pending;
+  u8 echo_missed;
+  u32 echo_interval;
+  u32 echo_failures;
+  f64 echo_deadline;
   f64 deadline;
 } pppoe_lcp_t;
 

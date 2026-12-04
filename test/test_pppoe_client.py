@@ -95,11 +95,14 @@ class TestPPPoEClient(VppTestCase):
         self.native_discovery(0xC223)
 
     def native_discovery(self, auth=0):
-        self.create_pg_interfaces(range(1))
-        wan = self.pg0
+        self.create_pg_interfaces(range(2))
+        wan, lan = self.pg_interfaces
         wan.admin_up()
+        lan.admin_up()
+        lan.config_ip4()
+        lan.resolve_arp()
         self.pg_enable_capture(self.pg_interfaces)
-        start = f"pppoe client discovery start interface {wan.name}"
+        start = f"pppoe client discovery start interface {wan.name} echo-interval 0"
         if auth:
             start += " username test-user password test-secret"
         self.vapi.cli(start)
@@ -258,8 +261,34 @@ class TestPPPoEClient(VppTestCase):
             self.assertIn("network-interface pppoe_client", state)
             self.assertIn("ip4 up ip6 up default-route no", state)
             name = state.split("network-interface ", 1)[1].split()[0]
-            self.assertIn("192.0.2.2", self.vapi.cli(f"show interface address {name}"))
+            addresses = self.vapi.cli("show interface address")
+            self.assertIn(name, addresses)
+            self.assertIn("192.0.2.2", addresses)
             self.assertIn("client-mode", self.vapi.cli("show pppoe session"))
+
+            # Passive LCP Echo must work after the network phase opens.
+            echo = self.send_and_expect(wan, [control(9, 117, b"\0" * 4)], wan)[0]
+            self.assertEqual(bytes(echo[PPPoE].payload)[:10],
+                             b"\xc0\x21\x0a\x75\x00\x08" + b"\0" * 4)
+
+            # The negotiated peer host route and shared data plane must
+            # support traffic in both directions without a default route.
+            inbound = (
+                Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8864)
+                / PPPoE(sessionid=77)
+                / PPP(proto=0x21)
+                / IP(src="192.0.2.1", dst=lan.remote_ip4)
+                / UDP(sport=1234, dport=5678)
+            )
+            self.send_and_expect(wan, [inbound] * 5, lan)
+            outbound = (
+                Ether(src=lan.remote_mac, dst=lan.local_mac)
+                / IP(src=lan.remote_ip4, dst="192.0.2.1")
+                / UDP(sport=5678, dport=1234)
+            )
+            encap = self.send_and_expect(lan, [outbound], wan)[0]
+            self.assertEqual(encap[PPPoE].sessionid, 77)
+            self.assertEqual(encap[IP].dst, "192.0.2.1")
             padt = (
                 Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8863)
                 / PPPoED(code=0xA7, sessionid=77)
@@ -273,6 +302,7 @@ class TestPPPoEClient(VppTestCase):
                 time.sleep(0.05)
             self.assertNotIn("network-interface", state)
             self.assertNotIn("client-mode", self.vapi.cli("show pppoe session"))
+            self.assertNotIn(name, self.vapi.cli("show interface address"))
         finally:
             self.vapi.cli(f"pppoe client discovery stop interface {wan.name}")
 

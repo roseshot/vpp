@@ -58,9 +58,14 @@ static u8 *
 format_pppoe_name (u8 * s, va_list * args)
 {
   u32 dev_instance = va_arg (*args, u32);
-  pppoe_session_t *t = pool_elt_at_index (pppoe_main.sessions, dev_instance);
-  return format (s, t->is_managed ? "pppoe_client%d" : "pppoe_session%d",
-                 dev_instance);
+  return format (s, "pppoe_session%d", dev_instance);
+}
+
+static u8 *
+format_pppoe_client_name (u8 *s, va_list *args)
+{
+  u32 dev_instance = va_arg (*args, u32);
+  return format (s, "pppoe_client%d", dev_instance);
 }
 
 static clib_error_t *
@@ -76,6 +81,15 @@ pppoe_interface_admin_up_down (vnet_main_t * vnm, u32 hw_if_index, u32 flags)
 VNET_DEVICE_CLASS (pppoe_device_class,static) = {
   .name = "PPPoE",
   .format_device_name = format_pppoe_name,
+  .admin_up_down_function = pppoe_interface_admin_up_down,
+};
+
+/* A separate naming class avoids inspecting recycled legacy session slots.
+ * Both device classes use the same hardware class and adjacency callbacks.
+ */
+VNET_DEVICE_CLASS (pppoe_client_device_class, static) = {
+  .name = "PPPoE client",
+  .format_device_name = format_pppoe_client_name,
   .admin_up_down_function = pppoe_interface_admin_up_down,
 };
 
@@ -302,7 +316,7 @@ pppoe_add_del_session_locked (vnet_pppoe_add_del_session_args_t *a,
   pppoe_entry_key_t key;
   pppoe_entry_result_t result;
   vnet_hw_interface_t *hi;
-  vnet_sw_interface_t *si;
+  vnet_sw_interface_t *si = 0;
   fib_prefix_t pfx;
 
   cached_key.raw = ~0;
@@ -431,7 +445,8 @@ pppoe_add_del_session_locked (vnet_pppoe_add_del_session_args_t *a,
       else
 	{
 	  hw_if_index = vnet_register_interface
-	    (vnm, pppoe_device_class.index, t - pem->sessions,
+	    (vnm, a->is_managed ? pppoe_client_device_class.index :
+                                  pppoe_device_class.index, t - pem->sessions,
 	     pppoe_hw_class.index, t - pem->sessions);
 	  hi = vnet_get_hw_interface (vnm, hw_if_index);
 	}
@@ -677,6 +692,11 @@ pppoe_client_network_up (pppoe_client_network_t *net,
     {
       net->local6 = *local6;
       net->fib6 = fib_table_get_index_for_sw_if_index (FIB_PROTOCOL_IP6, sw);
+      if (ip6_link_is_enabled (sw))
+        {
+          rv = VNET_API_ERROR_VALUE_EXIST;
+          goto done;
+        }
       rv = ip6_link_enable (sw, &net->local6);
       if (rv)
         goto done;

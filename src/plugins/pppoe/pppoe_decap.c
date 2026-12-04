@@ -188,7 +188,8 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
           if (PREDICT_FALSE (t0->is_client &&
               (clib_memcmp (h0->dst_address, t0->local_mac, 6) ||
                (t0->is_managed &&
-                (!(t0->client_protocols &
+                (!vnet_sw_interface_is_admin_up (vnm, t0->sw_if_index) ||
+                 !(t0->client_protocols &
                    (ppp_proto0 == PPP_PROTOCOL_ip4 ?
                       PPPOE_CLIENT_IP4 : PPPOE_CLIENT_IP6)) ||
                  clib_net_to_host_u16 (pppoe0->length) - 2 >
@@ -282,7 +283,8 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
           if (PREDICT_FALSE (t1->is_client &&
               (clib_memcmp (h1->dst_address, t1->local_mac, 6) ||
                (t1->is_managed &&
-                (!(t1->client_protocols &
+                (!vnet_sw_interface_is_admin_up (vnm, t1->sw_if_index) ||
+                 !(t1->client_protocols &
                    (ppp_proto1 == PPP_PROTOCOL_ip4 ?
                       PPPOE_CLIENT_IP4 : PPPOE_CLIENT_IP6)) ||
                  clib_net_to_host_u16 (pppoe1->length) - 2 >
@@ -408,7 +410,8 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
           if (PREDICT_FALSE (t0->is_client &&
               (clib_memcmp (h0->dst_address, t0->local_mac, 6) ||
                (t0->is_managed &&
-                (!(t0->client_protocols &
+                (!vnet_sw_interface_is_admin_up (vnm, t0->sw_if_index) ||
+                 !(t0->client_protocols &
                    (ppp_proto0 == PPP_PROTOCOL_ip4 ?
                       PPPOE_CLIENT_IP4 : PPPOE_CLIENT_IP6)) ||
                  clib_net_to_host_u16 (pppoe0->length) - 2 >

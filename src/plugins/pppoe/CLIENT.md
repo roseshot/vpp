@@ -36,14 +36,14 @@ Discovery input is handed to the main thread with a bounded pending-buffer
 count. PADS starts the native LCP negotiation subset (RFC 1661). LCP requires
 an exact Configure-Ack of our request and acknowledgement of the peer's
 request; it supports MRU, peer Magic-Number, Nak/Reject, bounded retries,
-Terminate-Request and passive Echo-Reply. PAP and CHAP-MD5 can be negotiated when credentials are configured. Neither PADS nor LCP Opened authorizes IP
+Terminate-Request and Echo-Request/Reply with configurable failure detection. PAP and CHAP-MD5 can be negotiated when credentials are configured. Neither PADS nor LCP Opened authorizes IP
 forwarding. IPCP and IPv6CP negotiate independently after authentication,
 and publish the negotiated network-layer configuration on a managed PPPoE
 interface when each NCP opens. Do not combine the discovery command with a
 manually provisioned session on the same access interface.
 
-Next increments: complete LCP/auth/NCP event coverage;
-keepalive, complete lifecycle failure testing, API and integration tests. New protocol
+Next increments: complete LCP/auth/NCP event coverage, lifecycle failure
+testing, API and integration tests. New protocol
 code should be written from RFCs using VPP pools, vectors and timers, without
 vendoring pppd or adding a new OpenSSL dependency.
 
@@ -83,3 +83,10 @@ NCP loss currently restarts the entire link. Do not change a managed
 interface's VRF or manually provision its negotiated addresses. Global IPv6
 address/prefix provisioning is outside IPv6CP. No default route is added
 unless explicitly requested.
+
+LCP keepalive defaults to a 10-second Echo-Request interval and three missed
+replies. Configure `echo-interval <seconds>` and `echo-failures <count>`
+on start; interval 0 disables active probing. Only matching Echo-Replies
+with the negotiated peer Magic-Number clear the failure count. A rejected
+IPCP or IPv6CP protocol is marked failed independently. An opened link
+restarts on keepalive failure.

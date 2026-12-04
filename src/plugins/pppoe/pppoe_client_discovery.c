@@ -293,7 +293,10 @@ discovery_network_sync (discovery_client_t *c)
       if (c->ipv6cp.state == PPPOE_NCP_OPENED)
         protocols |= PPPOE_CLIENT_IP6;
     }
-  if (c->network.protocols & ~protocols)
+  if ((c->network.protocols & ~protocols) ||
+      (c->network.sw_if_index != ~0 &&
+       !vnet_sw_interface_is_admin_up (vnet_get_main (),
+                                       c->network.sw_if_index)))
     return -1;
   if (!protocols || protocols == c->network.protocols)
     return 0;
@@ -425,6 +428,24 @@ discovery_rx (vlib_main_t *vm, uword event)
               pppoe_lcp_input (&c->lcp, payload + 2, len - 2, now,
                                discovery_lcp_send, c);
               discovery_auth_sync (c, now);
+              discovery_ncp_sync (c);
+              switch (c->lcp.rejected_protocol)
+                {
+                case PPPOE_IPCP_PROTOCOL:
+                  c->ipcp.state = PPPOE_NCP_FAILED;
+                  break;
+                case PPPOE_IPV6CP_PROTOCOL:
+                  c->ipv6cp.state = PPPOE_NCP_FAILED;
+                  break;
+                case PPPOE_PAP_PROTOCOL:
+                case PPPOE_CHAP_PROTOCOL:
+                  if (c->lcp.rejected_protocol == c->lcp.peer_auth)
+                    c->auth.state = PPPOE_AUTH_FAILED;
+                  break;
+                default:
+                  break;
+                }
+              c->lcp.rejected_protocol = 0;
             }
           else if (c->lcp.state == PPPOE_LCP_OPENED &&
                    (protocol == PPPOE_PAP_PROTOCOL ||
@@ -661,11 +682,15 @@ discovery_command (vlib_main_t *vm, unformat_input_t *input,
 
   pppoe_auth_t auth = { 0 };
   u8 default_route = 0;
+  u32 echo_interval = 10, echo_failures = 3;
   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
     {
       if (!auth.username && unformat (input, "username %v", &auth.username))
         continue;
       if (!auth.secret && unformat (input, "password %v", &auth.secret))
+        continue;
+      if (unformat (input, "echo-interval %u", &echo_interval) ||
+          unformat (input, "echo-failures %u", &echo_failures))
         continue;
       if (!default_route && unformat (input, "default-route"))
         {
@@ -674,6 +699,11 @@ discovery_command (vlib_main_t *vm, unformat_input_t *input,
         }
       pppoe_auth_free (&auth);
       return clib_error_return (0, "invalid client options");
+    }
+  if (!echo_failures || echo_failures > 255 || echo_interval > 3600)
+    {
+      pppoe_auth_free (&auth);
+      return clib_error_return (0, "invalid echo interval or failure count");
     }
   if (!!vec_len (auth.username) != !!vec_len (auth.secret) ||
       vec_len (auth.username) > 255 || vec_len (auth.secret) > 255)
@@ -687,6 +717,8 @@ discovery_command (vlib_main_t *vm, unformat_input_t *input,
   c->network.default_route = default_route;
   c->auth = auth;
   c->lcp.auth_supported = !!vec_len (auth.username);
+  c->lcp.echo_interval = echo_interval;
+  c->lcp.echo_failures = echo_failures;
   c->sw_if_index = sw_if_index;
   clib_memcpy_fast (c->local, hw->hw_address, 6);
   discovery_restart (c);
@@ -705,7 +737,7 @@ discovery_command (vlib_main_t *vm, unformat_input_t *input,
 
 VLIB_CLI_COMMAND (pppoe_client_discovery_command, static) = {
   .path = "pppoe client discovery",
-  .short_help = "pppoe client discovery start|stop interface <if> [username <user> password <secret>] [default-route]",
+  .short_help = "pppoe client discovery start|stop interface <if> [username <user> password <secret>] [default-route] [echo-interval <seconds>] [echo-failures <count>]",
   .function = discovery_command,
 };
 

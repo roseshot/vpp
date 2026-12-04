@@ -76,9 +76,13 @@ pppoe_lcp_start (pppoe_lcp_t *lcp)
 {
   u8 id = lcp->id + 1;
   u8 auth_supported = lcp->auth_supported;
+  u32 echo_interval = lcp->echo_interval;
+  u32 echo_failures = lcp->echo_failures;
   clib_memset (lcp, 0, sizeof (*lcp));
   lcp->id = id;
   lcp->auth_supported = auth_supported;
+  lcp->echo_interval = echo_interval;
+  lcp->echo_failures = echo_failures;
   lcp->state = PPPOE_LCP_REQ_SENT;
   lcp->local_mru = PPPOE_LCP_MRU;
   lcp->peer_mru = PPPOE_LCP_MRU;
@@ -89,8 +93,33 @@ pppoe_lcp_tick (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
                  void *ctx)
 {
   u8 options[4];
+  if (lcp->state == PPPOE_LCP_OPENED)
+    {
+      if (!lcp->echo_interval)
+        return;
+      if (!lcp->echo_deadline)
+        {
+          lcp->echo_deadline = now + lcp->echo_interval;
+          return;
+        }
+      if (lcp->echo_deadline > now)
+        return;
+      if (lcp->echo_pending && ++lcp->echo_missed >= lcp->echo_failures)
+        {
+          lcp->state = PPPOE_LCP_FAILED;
+          return;
+        }
+      /* No local Magic-Number was negotiated, so transmit zero. */
+      u8 magic[4] = { 0 };
+      lcp->echo_id++;
+      lcp->echo_pending = 1;
+      lcp_send_packet (send, ctx, LCP_ECHO_REQ, lcp->echo_id,
+                       magic, sizeof (magic));
+      lcp->echo_deadline = now + lcp->echo_interval;
+      return;
+    }
   if (lcp->state == PPPOE_LCP_DOWN || lcp->state == PPPOE_LCP_FAILED ||
-      lcp->state == PPPOE_LCP_OPENED || lcp->deadline > now)
+      lcp->deadline > now)
     return;
   if (lcp->attempts >= LCP_MAX_REQUESTS)
     {
@@ -249,9 +278,20 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
           vec_free (reply);
         }
       break;
-    case LCP_TERM_ACK:
     case LCP_PROTO_REJ:
+      if (lcp->state == PPPOE_LCP_OPENED && n >= 2)
+        lcp->rejected_protocol = lcp_u16 (options);
+      break;
     case LCP_ECHO_REPLY:
+      if (lcp->state == PPPOE_LCP_OPENED && lcp->echo_pending &&
+          id == lcp->echo_id && n >= 4 &&
+          !clib_memcmp (options, &lcp->peer_magic, 4))
+        {
+          lcp->echo_pending = 0;
+          lcp->echo_missed = 0;
+        }
+      break;
+    case LCP_TERM_ACK:
     case LCP_DISCARD_REQ:
       break;
     default:
@@ -268,6 +308,7 @@ format_pppoe_lcp_state (u8 *s, va_list *args)
   const pppoe_lcp_t *lcp = va_arg (*args, const pppoe_lcp_t *);
   const char *names[] = { "Down", "Req-Sent", "Ack-Rcvd", "Ack-Sent",
                           "Opened", "Failed" };
-  return format (s, "%s local-mru %u peer-mru %u",
-                 names[lcp->state], lcp->local_mru, lcp->peer_mru);
+  return format (s, "%s local-mru %u peer-mru %u echo-missed %u",
+                 names[lcp->state], lcp->local_mru, lcp->peer_mru,
+                 lcp->echo_missed);
 }
