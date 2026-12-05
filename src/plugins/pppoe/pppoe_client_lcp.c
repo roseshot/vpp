@@ -178,12 +178,14 @@ pppoe_lcp_start (pppoe_lcp_t *lcp)
   u16 max_mru = lcp->max_mru;
   u32 magic_seed = lcp->magic_seed;
   u64 cycles = clib_cpu_time_now ();
+  u16 tx_mru_cap = lcp->tx_mru_cap;
   u32 echo_interval = lcp->echo_interval;
   u32 echo_failures = lcp->echo_failures;
   clib_memset (lcp, 0, sizeof (*lcp));
   lcp->id = id;
   lcp->limits = limits;
   lcp->auth_supported = auth_supported;
+  lcp->tx_mru_cap = tx_mru_cap;
   lcp->echo_interval = echo_interval;
   lcp->echo_failures = echo_failures;
   lcp->state = PPPOE_LCP_REQ_SENT;
@@ -212,6 +214,50 @@ pppoe_lcp_close (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
   pppoe_lcp_tick (lcp, now, send, ctx);
 }
 
+/* Test negotiated transmit size before publishing network forwarding.
+ * A small reply proves only the smaller path; keep that cap for this SID. */
+static void
+lcp_probe_tick (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send, void *ctx)
+{
+  if (lcp->rejected_codes & (1U << LCP_ECHO_REQ))
+    {
+      lcp->tx_mru_cap = PPPOE_LCP_MRU;
+      lcp->probe_done = 1;
+      lcp->probe_pending = 0;
+      return;
+    }
+  if (lcp->probe_deadline > now)
+    return;
+  if (!lcp->probe_size)
+    lcp->probe_size = clib_min (pppoe_lcp_tx_mru (lcp), lcp->local_mru);
+  if (lcp->probe_size < PPPOE_LCP_MRU)
+    {
+      lcp->tx_mru_cap = lcp->probe_size;
+      lcp->probe_done = 1;
+      return;
+    }
+  if (lcp->probe_attempts >= lcp->echo_failures)
+    {
+      if (lcp->probe_size > PPPOE_LCP_MRU)
+        {
+          lcp->probe_size = PPPOE_LCP_MRU;
+          lcp->probe_attempts = 0;
+        }
+      else
+        {
+          lcp->state = PPPOE_LCP_FAILED;
+          return;
+        }
+    }
+  u8 data[PPPOE_LCP_MAX_MRU - 4] = { 0 };
+  clib_memcpy_fast (data, &lcp->local_magic, 4);
+  lcp->probe_id = ++lcp->echo_id;
+  lcp->probe_pending = lcp_send_packet (
+    send, ctx, LCP_ECHO_REQ, lcp->probe_id, data, lcp->probe_size - 4);
+  lcp->probe_attempts++;
+  lcp->probe_deadline = now + lcp->limits.restart_time;
+}
+
 void
 pppoe_lcp_tick (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
                  void *ctx)
@@ -237,6 +283,11 @@ pppoe_lcp_tick (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
     return;
   if (lcp->state == PPPOE_LCP_OPENED)
     {
+      if (!pppoe_lcp_probe_ready (lcp))
+        {
+          lcp_probe_tick (lcp, now, send, ctx);
+          return;
+        }
       if (!lcp->echo_interval || (lcp->rejected_codes & (1U << LCP_ECHO_REQ)))
         return;
       if (!lcp->echo_deadline)
@@ -400,7 +451,8 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
       lcp->state == PPPOE_LCP_FAILED)
     return;
   u16 plen = lcp_u16 (data + 2);
-  if (plen < 4 || plen > len || plen > lcp->local_mru)
+  if (plen < 4 || plen > len ||
+      plen > pppoe_lcp_packet_limit (lcp, data[0], 0))
     return;
   u8 code = data[0], id = data[1];
   if (pppoe_fsm_terminated (lcp->state))
@@ -429,7 +481,7 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
           id != lcp->id ||
           n != expected_len || clib_memcmp (expected, options, n))
         return;
-      lcp->attempts = 0;
+      pppoe_fsm_irc (&lcp->attempts);
       lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_RCA);
       break;
     case LCP_CONF_NAK:
@@ -445,7 +497,7 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
           lcp->state = PPPOE_LCP_FAILED;
           break;
         }
-      lcp->attempts = 0;
+      pppoe_fsm_irc (&lcp->attempts);
       lcp->request_sent = 0;
       lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_RCN);
       lcp->id++;
@@ -501,6 +553,17 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
         lcp->rejected_protocol = lcp_u16 (options);
       break;
     case LCP_ECHO_REPLY:
+      if (lcp->state == PPPOE_LCP_OPENED && lcp->probe_pending &&
+          id == lcp->probe_id && plen == lcp->probe_size && n >= 4 &&
+          !clib_memcmp (options, &lcp->peer_magic, 4))
+        {
+          if (lcp->probe_size <= PPPOE_LCP_MRU)
+            lcp->tx_mru_cap = PPPOE_LCP_MRU;
+          lcp->probe_pending = 0;
+          lcp->probe_done = 1;
+          lcp->echo_deadline = 0;
+          break;
+        }
       if (lcp->state == PPPOE_LCP_OPENED && lcp->echo_pending &&
           id == lcp->echo_id && n >= 4)
         {
@@ -524,7 +587,7 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
     default:
       /* RUC is valid during negotiation as well as in Opened. */
       lcp_send_packet (send, ctx, LCP_CODE_REJ, ++lcp->code_reject_id,
-                       data, clib_min (plen, lcp->peer_mru - 4));
+                       data, clib_min (plen, lcp->max_mru - 4));
       break;
     }
 }

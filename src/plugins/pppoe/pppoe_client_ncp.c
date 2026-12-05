@@ -141,6 +141,7 @@ ncp_suggest_iid (const pppoe_ncp_t *ncp, u8 out[8], const u8 avoid[8])
     }
   while (!ncp_value_valid (ncp, out) ||
          !clib_memcmp (out, ncp->local, 8) ||
+         !clib_memcmp (out, ncp->peer, 8) ||
          !clib_memcmp (out, avoid, 8));
 }
 
@@ -275,6 +276,10 @@ ncp_peer_request (pppoe_ncp_t *ncp, u8 id, const u8 *data, u16 len,
         {
           if (seen)
             ncp_send (ncp, send, ctx, NCP_CONF_REJ, id, data, len);
+          /* A repeated missing IID must not be NAKed again. Terminate
+           * this negotiation rather than publish IPv6 without an IID. */
+          if (!seen)
+            ncp_send (ncp, send, ctx, NCP_TERM_REQ, ++ncp->id, 0, 0);
           /* No valid IID: do not enable IPv6 without a recovery policy. */
           ncp->state = PPPOE_NCP_FAILED;
           goto done;
@@ -348,7 +353,7 @@ pppoe_ncp_input (pppoe_ncp_t *ncp, const u8 *data, u16 len,
           (pppoe_fsm_peer_acked (ncp->state) &&
            !clib_memcmp (ncp->local, ncp->peer, ncp_value_size (ncp))))
         return;
-      ncp->attempts = 0;
+      pppoe_fsm_irc (&ncp->attempts);
       ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_RCA);
       break;
     case NCP_CONF_NAK:
@@ -379,8 +384,6 @@ pppoe_ncp_input (pppoe_ncp_t *ncp, const u8 *data, u16 len,
             {
               u8 next[8];
               ncp_suggest_iid (ncp, next, opt + 2);
-              if (!clib_memcmp (next, ncp->peer, 8))
-                next[5] ^= 1;
               clib_memcpy_fast (ncp->local, next, 8);
             }
           else
@@ -393,7 +396,7 @@ pppoe_ncp_input (pppoe_ncp_t *ncp, const u8 *data, u16 len,
           ncp->state = PPPOE_NCP_FAILED;
           break;
         }
-      ncp->attempts = 0;
+      pppoe_fsm_irc (&ncp->attempts);
       ncp->request_sent = 0;
       ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_RCN);
       ncp->id++;

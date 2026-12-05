@@ -263,6 +263,7 @@ discovery_restart (discovery_client_t *c)
   c->lcp.state = PPPOE_LCP_DOWN;
   c->lcp.max_mru = PPPOE_LCP_MRU;
   c->lcp.local_mru = c->lcp.peer_mru = 0;
+  c->lcp.tx_mru_cap = 0;
   c->lcp.local_magic = c->lcp.peer_magic = 0;
   c->advertised_payload = discovery_access_payload (c);
   c->offered_payload = PPPOE_LCP_MRU;
@@ -363,7 +364,9 @@ discovery_ppp_send (void *ctx, u16 protocol, const u8 *data, u16 len)
   if (!c->session_id || c->state != DISC_ESTABLISHED ||
       !vnet_sw_interface_is_api_valid (vnm, c->sw_if_index) ||
       !vnet_sw_interface_is_admin_up (vnm, c->sw_if_index) ||
-      len > c->lcp.peer_mru)
+      len > (protocol == PPPOE_LCP_PROTOCOL && len ?
+               pppoe_lcp_packet_limit (&c->lcp, data[0], 1) :
+               pppoe_lcp_tx_mru (&c->lcp)))
     return 0;
   u8 *rewrite = pppoe_client_eth_rewrite (vnm, c->sw_if_index, c->peer,
                                           ETHERNET_TYPE_PPPOE_SESSION);
@@ -489,7 +492,7 @@ discovery_ncp_sync (discovery_client_t *c)
       if (c->lcp.local_mru < 1280 || c->lcp.peer_mru < 1280)
         c->ipv6cp.state = PPPOE_NCP_FAILED;
     }
-  c->ipcp.peer_mru = c->ipv6cp.peer_mru = c->lcp.peer_mru;
+  c->ipcp.peer_mru = c->ipv6cp.peer_mru = pppoe_lcp_tx_mru (&c->lcp);
 }
 
 /* Synchronize each NCP independently, retaining the managed interface
@@ -499,7 +502,8 @@ discovery_network_sync (discovery_client_t *c)
 {
   u8 protocols = 0;
   if (c->lcp.state == PPPOE_LCP_OPENED &&
-      c->auth.state == PPPOE_AUTH_COMPLETE)
+      c->auth.state == PPPOE_AUTH_COMPLETE &&
+      pppoe_lcp_probe_ready (&c->lcp))
     {
       if (c->ipcp.state == PPPOE_NCP_OPENED)
         protocols |= PPPOE_CLIENT_IP4;
@@ -530,7 +534,7 @@ discovery_network_sync (discovery_client_t *c)
   discovery_session_args (c, &a);
   return pppoe_client_network_up (&c->network, &a, protocols,
                                   &local4, &peer4, &local6,
-                                  clib_min (c->lcp.local_mru, c->lcp.peer_mru));
+                                  clib_min (c->lcp.local_mru, pppoe_lcp_tx_mru (&c->lcp)));
 }
 
 /* Validate every tag before changing state. Retain only tags that RFC 2516
@@ -714,12 +718,17 @@ discovery_rx (vlib_main_t *vm, uword event)
   if (type == ETHERNET_TYPE_PPPOE_SESSION)
     {
       if (c->state == DISC_ESTABLISHED && !ph->code &&
-          sid == c->session_id && len >= 2 && len - 2 <= c->lcp.local_mru &&
+          sid == c->session_id && len >= 2 &&
           !clib_memcmp (eth->src_address, c->peer, 6))
         {
           c->ppp_rx++;
           const u8 *payload = (const u8 *) (ph + 1);
           u16 protocol = ((u16) payload[0] << 8) | payload[1];
+          u16 limit = protocol == PPPOE_LCP_PROTOCOL && len >= 3 ?
+                        pppoe_lcp_packet_limit (&c->lcp, payload[2], 0) :
+                        c->lcp.local_mru;
+          if (len - 2 > limit)
+            goto done;
           f64 now = vlib_time_now (vm);
           if (protocol == PPPOE_LCP_PROTOCOL)
             {

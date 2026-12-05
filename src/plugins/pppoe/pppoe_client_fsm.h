@@ -54,6 +54,14 @@ typedef struct
     .max_terminate = PPPOE_FSM_MAX_TERMINATE,                                    \
     .max_failure = PPPOE_FSM_MAX_FAILURE }
 
+/* Shared RFC 1661 irc action: successful Configure replies initialize
+ * the restart counter independently of the bounded negotiation budget. */
+static_always_inline void
+pppoe_fsm_irc (u8 *attempts)
+{
+  *attempts = 0;
+}
+
 static_always_inline int
 pppoe_fsm_local_acked (pppoe_fsm_state_t state)
 {

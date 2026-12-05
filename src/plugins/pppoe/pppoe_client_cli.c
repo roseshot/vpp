@@ -124,7 +124,7 @@ VLIB_CLI_COMMAND (pppoe_client_config_command, static) = {
                      .help = "1492 or 1500; RFC 4638 requires access MTU 1508"),
     CLI_FLAG ("default-route"),
     CLI_OPT_KEYWORD ("echo-interval", cli_type_u32, .max = 3600,
-                     .help = "Seconds between probes; zero disables probing"),
+                     .help = "Seconds between probes; zero disables keepalive and MRU path test"),
     CLI_OPT_KEYWORD ("echo-failures", cli_type_u32, .min = 1, .max = 255),
     CLI_OPT_KEYWORD ("restart-time", cli_type_u32, .min = 1, .max = 60),
     CLI_OPT_KEYWORD ("max-configure", cli_type_u32, .min = 1, .max = 255),

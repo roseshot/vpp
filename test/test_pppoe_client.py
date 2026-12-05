@@ -396,6 +396,14 @@ class TestPPPoEClient(VppTestCase):
         """Unsolicited Terminate-Ack resynchronizes one NCP."""
         self.native_discovery(ncp_term_ack=True)
 
+    def test_lcp_control_mru(self):
+        """LCP Code-Reject uses the discovery MRU even after a small MRU."""
+        self.native_discovery(control_mru=True)
+
+    def test_ipv6cp_iid_collision(self):
+        """A colliding IID is NAKed with a distinct nonzero local IID."""
+        self.native_discovery(iid_collision=True)
+
     def test_persistent_redial(self):
         """Retain interface and static route across replacement session ID."""
         self.native_discovery(redial=True)
@@ -404,7 +412,8 @@ class TestPPPoEClient(VppTestCase):
                          lcp_options="default", ncp_lifecycle=False,
                          service_name=b"", redial=False,
                          wildcard_service=False, rejected_protocol=0,
-                         ncp_term_ack=False):
+                         ncp_term_ack=False, control_mru=False,
+                         iid_collision=False):
         self.create_pg_interfaces(range(2))
         wan, lan = self.pg_interfaces
         wan.admin_up()
@@ -574,7 +583,9 @@ class TestPPPoEClient(VppTestCase):
             self.assertNotIn("lcp Opened", state)
             peer_magic = struct.pack("!I",
                 (struct.unpack("!I", local_magic)[0] % 0xffffffff) + 1)
-            peer_options = b"\x01\x04\x05\xd4\x05\x06" + peer_magic
+            peer_options = (b"\x01\x04" + struct.pack(
+                "!H", 1280 if control_mru else 1492
+            ) + b"\x05\x06" + peer_magic)
             if auth == 0xC023:
                 peer_options += b"\x03\x04\xc0\x23"
             elif auth == 0xC223:
@@ -688,6 +699,14 @@ class TestPPPoEClient(VppTestCase):
             ipv6cp = requests[0x8057]
             self.assertEqual(ipv6cp[2], 1)
             iid = ipv6cp[6:16]
+            if iid_collision:
+                colliding = ncp_packet(0x8057, 1, 110, iid)
+                response = self.send_and_expect(wan, [colliding], wan)[0]
+                body = bytes(response[PPPoE].payload)
+                self.assertEqual(body[:4], b"\x80\x57\x03\x6e")
+                self.assertEqual(body[6:8], b"\x01\x0a")
+                self.assertNotIn(body[8:16], (iid[2:], b"\0" * 8))
+                self.assertEqual(body[8] & 2, 0)
             peer6 = b"\x01\x0a\x02\x00\x00\x00\x00\x00\x00\x01"
             ip6_ack = self.send_and_expect(
                 wan, [ncp_packet(0x8057, 1, 112, peer6)], wan
@@ -762,6 +781,13 @@ class TestPPPoEClient(VppTestCase):
                 self.assertTrue(after.auth_complete and after.ip4_up and after.ip6_up)
                 self.assertEqual(after.session_id, 77)
                 self.assertEqual(after.network_sw_if_index, row.network_sw_if_index)
+
+            if control_mru:
+                unknown = control(99, 116, b"x" * 1300)
+                response = self.send_and_expect(wan, [unknown], wan)[0]
+                payload = bytes(response[PPPoE].payload)
+                self.assertEqual(payload[:3], b"\xc0\x21\x07")
+                self.assertEqual(payload[6:], bytes(unknown[PPPoE].payload)[2:])
 
             # Passive LCP Echo must work after the network phase opens.
             echo = self.send_and_expect(wan, [control(9, 117, peer_magic)], wan)[0]

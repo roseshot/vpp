@@ -78,6 +78,35 @@ pppoe_parse_input (vlib_main_t *vm, vlib_buffer_t *b,
   return 1;
 }
 
+/* PPPoE Length excludes Ethernet padding. Trim the entire chain before
+ * advancing past the PPP header, including the cached chain length. */
+static_always_inline void
+pppoe_trim_packet (vlib_main_t *vm, vlib_buffer_t *first, u32 length)
+{
+  vlib_buffer_t *b = first;
+  u32 remaining = length;
+  if (PREDICT_TRUE (!(b->flags & VLIB_BUFFER_NEXT_PRESENT)))
+    {
+      b->current_length = length;
+      return;
+    }
+  while (remaining > b->current_length)
+    {
+      remaining -= b->current_length;
+      b = vlib_get_buffer (vm, b->next_buffer);
+    }
+  b->current_length = remaining;
+  if (b->flags & VLIB_BUFFER_NEXT_PRESENT)
+    {
+      u32 tail = b->next_buffer;
+      b->flags &= ~VLIB_BUFFER_NEXT_PRESENT;
+      vlib_buffer_free (vm, &tail, 1);
+    }
+  first->total_length_not_including_first_buffer =
+    length - first->current_length;
+  first->flags |= VLIB_BUFFER_TOTAL_LENGTH_VALID;
+}
+
 VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
              vlib_node_runtime_t * node,
              vlib_frame_t * from_frame)
@@ -204,9 +233,8 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
               next0 = PPPOE_INPUT_NEXT_DROP;
               goto trace0;
             }
-          if (!(b0->flags & VLIB_BUFFER_NEXT_PRESENT))
-            b0->current_length =
-              l2_len0 + 6 + clib_net_to_host_u16 (pppoe0->length);
+          pppoe_trim_packet (vm, b0,
+                             l2_len0 + 6 + clib_net_to_host_u16 (pppoe0->length));
           vlib_buffer_advance (b0, l2_len0 + sizeof (*pppoe0));
 
           next0 = (ppp_proto0==PPP_PROTOCOL_ip4)?
@@ -299,9 +327,8 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
               next1 = PPPOE_INPUT_NEXT_DROP;
               goto trace1;
             }
-          if (!(b1->flags & VLIB_BUFFER_NEXT_PRESENT))
-            b1->current_length =
-              l2_len1 + 6 + clib_net_to_host_u16 (pppoe1->length);
+          pppoe_trim_packet (vm, b1,
+                             l2_len1 + 6 + clib_net_to_host_u16 (pppoe1->length));
           vlib_buffer_advance (b1, l2_len1 + sizeof (*pppoe1));
 
           next1 = (ppp_proto1==PPP_PROTOCOL_ip4)?
@@ -426,9 +453,8 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
               next0 = PPPOE_INPUT_NEXT_DROP;
               goto trace00;
             }
-          if (!(b0->flags & VLIB_BUFFER_NEXT_PRESENT))
-            b0->current_length =
-              l2_len0 + 6 + clib_net_to_host_u16 (pppoe0->length);
+          pppoe_trim_packet (vm, b0,
+                             l2_len0 + 6 + clib_net_to_host_u16 (pppoe0->length));
           vlib_buffer_advance (b0, l2_len0 + sizeof (*pppoe0));
 
           next0 = (ppp_proto0==PPP_PROTOCOL_ip4)?

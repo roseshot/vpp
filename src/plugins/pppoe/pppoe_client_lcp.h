@@ -42,6 +42,13 @@ typedef struct
   u16 max_mru; /* discovery-confirmed PPP information limit */
   u16 local_mru;
   u16 peer_mru;
+  u16 probe_size;
+  u16 tx_mru_cap; /* RFC 4638 path limit, retained until new session */
+  u8 probe_done;
+  u8 probe_attempts;
+  u8 probe_id;
+  u8 probe_pending;
+  f64 probe_deadline;
   u32 local_magic;
   u32 peer_magic;
   u32 magic_seed;
@@ -58,6 +65,29 @@ typedef struct
 
 /* The callback copies payload synchronously. Return nonzero on success. */
 typedef int (*pppoe_lcp_send_fn) (void *ctx, const u8 *data, u16 length);
+
+/* Codes 1-7 use the discovery limit, not a negotiated small MRU. */
+static_always_inline u16
+pppoe_lcp_packet_limit (const pppoe_lcp_t *lcp, u8 code, u8 transmit)
+{
+  if (code >= 1 && code <= 7)
+    return lcp->max_mru;
+  return transmit ? lcp->peer_mru : lcp->local_mru;
+}
+
+static_always_inline int
+pppoe_lcp_probe_ready (const pppoe_lcp_t *lcp)
+{
+  return lcp->peer_mru <= PPPOE_LCP_MRU || !lcp->echo_interval ||
+         lcp->probe_done;
+}
+
+static_always_inline u16
+pppoe_lcp_tx_mru (const pppoe_lcp_t *lcp)
+{
+  return lcp->tx_mru_cap ? clib_min (lcp->peer_mru, lcp->tx_mru_cap) :
+                          lcp->peer_mru;
+}
 
 void pppoe_lcp_start (pppoe_lcp_t *lcp);
 void pppoe_lcp_close (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
