@@ -264,6 +264,7 @@ discovery_restart (discovery_client_t *c)
   c->lcp.max_mru = PPPOE_LCP_MRU;
   c->lcp.local_mru = c->lcp.peer_mru = 0;
   c->lcp.tx_mru_cap = 0;
+  c->lcp.rejected_codes = 0;
   c->lcp.local_magic = c->lcp.peer_magic = 0;
   c->advertised_payload = discovery_access_payload (c);
   c->offered_payload = PPPOE_LCP_MRU;

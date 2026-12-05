@@ -3,6 +3,7 @@ import hashlib
 import struct
 import time
 import unittest
+from unittest import mock
 
 from scapy.layers.l2 import Ether
 from scapy.layers.ppp import PPPoE, PPPoED, PPP
@@ -412,6 +413,18 @@ class TestPPPoEClient(VppTestCase):
         """A failed jumbo Echo falls back to a 1492-byte transmit cap."""
         self.native_discovery(jumbo=True, jumbo_fallback=True)
 
+    def test_jumbo_echo_reject(self):
+        """Echo Code-Reject disables probing and retains a safe MTU."""
+        self.native_discovery(jumbo=True, jumbo_reject=True)
+
+    def test_lcp_restart_counter(self):
+        """Valid Naks do not consume the retransmission budget."""
+        self.native_discovery(lcp_options="counter")
+
+    def test_chained_pppoe_padding(self):
+        """Trim the declared PPP payload across multiple VLIB buffers."""
+        self.native_discovery(chain_padding=True)
+
     def test_persistent_redial(self):
         """Retain interface and static route across replacement session ID."""
         self.native_discovery(redial=True)
@@ -422,7 +435,8 @@ class TestPPPoEClient(VppTestCase):
                          wildcard_service=False, rejected_protocol=0,
                          ncp_term_ack=False, control_mru=False,
                          iid_collision=False, jumbo=False,
-                         jumbo_fallback=False):
+                         jumbo_fallback=False, jumbo_reject=False,
+                         chain_padding=False):
         self.create_pg_interfaces(range(2))
         wan, lan = self.pg_interfaces
         wan.admin_up()
@@ -561,6 +575,20 @@ class TestPPPoEClient(VppTestCase):
                 self.assertNotEqual(payload[3], local_id)
                 self.assertEqual(payload[4:6], b"\x00\x04")
                 local_id, options, local_magic = payload[3], b"", b"\0" * 4
+            elif lcp_options == "counter":
+                # More valid replies than Max-Configure must not exhaust the
+                # retransmission counter; keep the final MRU at 1492.
+                for idx in range(12):
+                    value = 1400 if idx % 2 == 0 else 1492
+                    nak = b"\x01\x04" + struct.pack("!H", value)
+                    response = self.send_and_expect(
+                        wan, [control(3, local_id, nak)], wan
+                    )[0]
+                    payload = bytes(response[PPPoE].payload)
+                    self.assertEqual(payload[:3], b"\xc0\x21\x01")
+                    self.assertNotEqual(payload[3], local_id)
+                    self.assertEqual(payload[6:10], nak)
+                    local_id, options = payload[3], payload[6:16]
             elif lcp_options == "nak":
                 for ident, magic in ((90, b"\0" * 4), (91, local_magic)):
                     req_opt = b"\x05\x06" + magic
@@ -671,7 +699,10 @@ class TestPPPoEClient(VppTestCase):
                     payload = bytes(probe_pkt[PPPoE].payload)
                     self.assertEqual(payload[:3], b"\xc0\x21\x09")
                     self.assertEqual(struct.unpack("!H", payload[4:6])[0], 1492)
-                auth_done = control(10, payload[3], peer_magic + payload[10:])
+                if jumbo_reject:
+                    auth_done = control(7, 115, payload[2:100])
+                else:
+                    auth_done = control(10, payload[3], peer_magic + payload[10:])
             ncp_packets = self.send_and_expect(wan, [auth_done], wan, n_rx=2)
             requests = {
                 struct.unpack("!H", bytes(pkt[PPPoE].payload)[:2])[0]:
@@ -780,7 +811,10 @@ class TestPPPoEClient(VppTestCase):
                 interfaces = self.vapi.sw_interface_dump(
                     sw_if_index=row.network_sw_if_index
                 )
-                self.assertEqual(interfaces[0].mtu[0], 1492 if jumbo_fallback else 1500)
+                self.assertEqual(
+                    interfaces[0].mtu[0],
+                    1492 if jumbo_fallback or jumbo_reject else 1500,
+                )
             addresses = self.vapi.cli("show interface address")
             self.assertIn(name, addresses)
             self.assertIn("192.0.2.2", addresses)
@@ -842,6 +876,24 @@ class TestPPPoEClient(VppTestCase):
                 / UDP(sport=1234, dport=5678)
             )
             self.send_and_expect(wan, [inbound] * 5, lan)
+            if chain_padding:
+                # Force 128-byte PG buffers; the declared payload terminates
+                # either in the first or second buffer, followed by padding.
+                packets = []
+                for size in (64, 180):
+                    original = inbound / Raw(b"x" * size)
+                    packets.append(Ether(bytes(original) + b"\0" * 300))
+                get_input_cli = wan.get_input_cli
+                with mock.patch.object(
+                    wan, "get_input_cli",
+                    side_effect=lambda *args, **kwargs:
+                        get_input_cli(*args, **kwargs) + " buffer-size 128",
+                ):
+                    received = self.send_and_expect(wan, packets * 3, lan)
+                self.assertEqual(len(received), 6)
+                for packet in received:
+                    self.assertEqual(len(bytes(packet[IP])), packet[IP].len)
+                    self.assertIn(len(bytes(packet[UDP].payload)), (64, 180))
             outbound = (
                 Ether(src=lan.remote_mac, dst=lan.local_mac)
                 / IP(src=lan.remote_ip4, dst="192.0.2.1")

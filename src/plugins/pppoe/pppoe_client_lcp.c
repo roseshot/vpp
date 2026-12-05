@@ -179,6 +179,7 @@ pppoe_lcp_start (pppoe_lcp_t *lcp)
   u32 magic_seed = lcp->magic_seed;
   u64 cycles = clib_cpu_time_now ();
   u16 tx_mru_cap = lcp->tx_mru_cap;
+  u16 rejected_codes = lcp->rejected_codes;
   u32 echo_interval = lcp->echo_interval;
   u32 echo_failures = lcp->echo_failures;
   clib_memset (lcp, 0, sizeof (*lcp));
@@ -186,6 +187,7 @@ pppoe_lcp_start (pppoe_lcp_t *lcp)
   lcp->limits = limits;
   lcp->auth_supported = auth_supported;
   lcp->tx_mru_cap = tx_mru_cap;
+  lcp->rejected_codes = rejected_codes;
   lcp->echo_interval = echo_interval;
   lcp->echo_failures = echo_failures;
   lcp->state = PPPOE_LCP_REQ_SENT;
@@ -464,6 +466,9 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
       else if (code == LCP_TERM_ACK && lcp->state == PPPOE_FSM_CLOSING &&
                lcp->terminate_sent && id == lcp->terminate_id)
         lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_RTA);
+      else if (code == LCP_CODE_REJ && plen > 4 &&
+               data[4] >= LCP_CONF_REQ && data[4] <= LCP_CODE_REJ)
+        lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_TO_EXPIRED);
       return;
     }
   const u8 *options = data + 4;
@@ -557,8 +562,8 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
           id == lcp->probe_id && plen == lcp->probe_size && n >= 4 &&
           !clib_memcmp (options, &lcp->peer_magic, 4))
         {
-          if (lcp->probe_size <= PPPOE_LCP_MRU)
-            lcp->tx_mru_cap = PPPOE_LCP_MRU;
+          if (lcp->probe_size < pppoe_lcp_tx_mru (lcp))
+            lcp->tx_mru_cap = lcp->probe_size;
           lcp->probe_pending = 0;
           lcp->probe_done = 1;
           lcp->echo_deadline = 0;

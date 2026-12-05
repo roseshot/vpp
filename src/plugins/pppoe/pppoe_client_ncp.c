@@ -278,8 +278,6 @@ ncp_peer_request (pppoe_ncp_t *ncp, u8 id, const u8 *data, u16 len,
             ncp_send (ncp, send, ctx, NCP_CONF_REJ, id, data, len);
           /* A repeated missing IID must not be NAKed again. Terminate
            * this negotiation rather than publish IPv6 without an IID. */
-          if (!seen)
-            ncp_send (ncp, send, ctx, NCP_TERM_REQ, ++ncp->id, 0, 0);
           /* No valid IID: do not enable IPv6 without a recovery policy. */
           ncp->state = PPPOE_NCP_FAILED;
           goto done;
