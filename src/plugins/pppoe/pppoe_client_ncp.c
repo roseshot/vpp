@@ -266,6 +266,12 @@ ncp_peer_request (pppoe_ncp_t *ncp, u8 id, const u8 *data, u16 len,
       left -= size;
     }
 
+  /* Do not append the IID again after a repeated omission. A later
+   * request containing an IID may restart this NCP. */
+  if (ncp->state == PPPOE_FSM_STOPPED &&
+      ncp->protocol == PPPOE_IPV6CP_PROTOCOL && !seen && ncp->iid_missing_nak)
+    goto done;
+
   if (ncp->state == PPPOE_NCP_OPENED || ncp->state == PPPOE_FSM_STOPPED)
     {
       ncp->state = PPPOE_NCP_REQ_SENT;
@@ -290,10 +296,9 @@ ncp_peer_request (pppoe_ncp_t *ncp, u8 id, const u8 *data, u16 len,
         {
           if (seen)
             ncp_send (ncp, send, ctx, NCP_CONF_REJ, id, data, len);
-          /* A repeated missing IID must not be NAKed again. Terminate
-           * this negotiation rather than publish IPv6 without an IID. */
-          /* No valid IID: do not enable IPv6 without a recovery policy. */
-          ncp->state = PPPOE_NCP_FAILED;
+          /* Do not publish IPv6 without an IID. A later valid request
+           * can restart this NCP while the other family stays up. */
+          ncp->state = PPPOE_FSM_STOPPED;
           goto done;
         }
       u8 suggested[10] = { 1, 10 };
@@ -352,7 +357,9 @@ pppoe_ncp_input (pppoe_ncp_t *ncp, const u8 *data, u16 len,
   if (ncp->state == PPPOE_FSM_STOPPING ||
       ncp->state == PPPOE_FSM_STOPPED)
     {
-      if (code == NCP_TERM_REQ)
+      if (code == NCP_TERM_REQ ||
+          (ncp->state == PPPOE_FSM_STOPPED &&
+           (code == NCP_CONF_ACK || code == NCP_CONF_NAK || code == NCP_CONF_REJ)))
         ncp_send (ncp, send, ctx, NCP_TERM_ACK, id, 0, 0);
       if (ncp->state == PPPOE_FSM_STOPPING && code == NCP_TERM_ACK)
         ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_RTA);
@@ -381,8 +388,9 @@ pppoe_ncp_input (pppoe_ncp_t *ncp, const u8 *data, u16 len,
           (pppoe_fsm_peer_acked (ncp->state) &&
            !clib_memcmp (ncp->local, ncp->peer, ncp_value_size (ncp))))
         return;
-      ncp->state = pppoe_fsm_apply (ncp->state, PPPOE_FSM_RCA,
-                                     &ncp->attempts, ncp->limits.max_configure);
+      ncp->state = pppoe_fsm_configure_event (
+        ncp->state, PPPOE_FSM_RCA, &ncp->attempts, ncp->limits.max_configure,
+        &ncp->id, &ncp->request_sent, &ncp->deadline, now);
       break;
     case NCP_CONF_NAK:
     case NCP_CONF_REJ:
@@ -424,11 +432,9 @@ pppoe_ncp_input (pppoe_ncp_t *ncp, const u8 *data, u16 len,
           ncp->state = PPPOE_NCP_FAILED;
           break;
         }
-      ncp->request_sent = 0;
-      ncp->state = pppoe_fsm_apply (ncp->state, PPPOE_FSM_RCN,
-                                     &ncp->attempts, ncp->limits.max_configure);
-      ncp->id++;
-      ncp->deadline = now;
+      ncp->state = pppoe_fsm_configure_event (
+        ncp->state, PPPOE_FSM_RCN, &ncp->attempts, ncp->limits.max_configure,
+        &ncp->id, &ncp->request_sent, &ncp->deadline, now);
       break;
     case NCP_TERM_REQ:
       ncp_send (ncp, send, ctx, NCP_TERM_ACK, id, 0, 0);
@@ -443,14 +449,13 @@ pppoe_ncp_input (pppoe_ncp_t *ncp, const u8 *data, u16 len,
       if (ncp->state == PPPOE_NCP_OPENED)
         {
           /* RTA in Opened: withdraw this family and renegotiate. */
-          ncp->state = PPPOE_NCP_REQ_SENT;
-          ncp->request_sent = 0;
           ncp->attempts = 0;
           ncp->configure_changes = 0;
           ncp->nak_count = 0;
           ncp->iid_missing_nak = 0;
-          ncp->id++;
-          ncp->deadline = now;
+          ncp->state = pppoe_fsm_configure_event (
+            ncp->state, PPPOE_FSM_RTA, &ncp->attempts, ncp->limits.max_configure,
+            &ncp->id, &ncp->request_sent, &ncp->deadline, now);
         }
       else
         ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_RTA);

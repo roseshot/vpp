@@ -606,6 +606,10 @@ class TestPPPoEClient(VppTestCase):
         """LCP Code-Reject uses the discovery MRU even after a small MRU."""
         self.native_discovery(control_mru=True)
 
+    def test_ipv6cp_missing_iid_recovery(self):
+        """A stopped IPv6CP can recover on the same PPP session."""
+        self.native_discovery(iid_recovery=True)
+
     def test_ipv6cp_iid_collision(self):
         """A colliding IID is NAKed with a distinct nonzero local IID."""
         self.native_discovery(iid_collision=True)
@@ -659,7 +663,8 @@ class TestPPPoEClient(VppTestCase):
                          iid_collision=False, jumbo=False,
                          jumbo_fallback=False, jumbo_reject=False,
                          chain_padding=False, jumbo_mru=1500,
-                         peer_default_mru=False, pap_empty_password=False):
+                         peer_default_mru=False, pap_empty_password=False,
+                         iid_recovery=False):
         self.create_pg_interfaces(range(2))
         wan, lan = self.pg_interfaces
         wan.admin_up()
@@ -1194,6 +1199,46 @@ class TestPPPoEClient(VppTestCase):
                         break
                     time.sleep(0.05)
                 self.assertTrue(after.ip4_up and after.ip6_up)
+
+            if iid_recovery:
+                replies = self.send_and_expect(
+                    wan, [ncp_packet(0x8057, 1, 120)], wan, n_rx=2
+                )
+                conf = {bytes(p[PPPoE].payload)[2]: bytes(p[PPPoE].payload)
+                        for p in replies}
+                self.assertEqual(set(conf), {1, 3})
+                self.assertEqual(conf[3][6:8], b"\x01\x0a")
+                self.send_and_assert_no_replies(
+                    wan, [ncp_packet(0x8057, 1, 121)], timeout=0.2
+                )
+                self.assertIn("ipv6cp Stopped", self.vapi.cli("show pppoe client"))
+                self.send_and_assert_no_replies(
+                    wan, [ncp_packet(0x8057, 1, 122)], timeout=0.2
+                )
+                stale = self.send_and_expect(
+                    wan, [ncp_packet(0x8057, 2, conf[1][3], conf[1][6:])], wan
+                )[0]
+                self.assertEqual(bytes(stale[PPPoE].payload)[:3], b"\x80\x57\x06")
+                down = self.vapi.pppoe_client_dump(sw_if_index=wan.sw_if_index)[0]
+                self.assertTrue(down.ip4_up)
+                self.assertFalse(down.ip6_up)
+                replies = self.send_and_expect(
+                    wan, [ncp_packet(0x8057, 1, 123, peer6)], wan, n_rx=2
+                )
+                conf = {bytes(p[PPPoE].payload)[2]: bytes(p[PPPoE].payload)
+                        for p in replies}
+                self.assertEqual(set(conf), {1, 2})
+                self.pg_send(wan, [ncp_packet(0x8057, 2, conf[1][3], conf[1][6:])])
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    restored = self.vapi.pppoe_client_dump(
+                        sw_if_index=wan.sw_if_index)[0]
+                    if restored.ip6_up:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(restored.ip4_up and restored.ip6_up)
+                self.assertEqual(restored.session_id, row.session_id)
+                self.assertEqual(restored.network_sw_if_index, row.network_sw_if_index)
 
             if ncp_lifecycle:
                 # Renegotiate IPv4 while IPv6 remains published.

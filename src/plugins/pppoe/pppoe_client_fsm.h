@@ -209,4 +209,22 @@ pppoe_fsm_apply (pppoe_fsm_state_t state, pppoe_fsm_event_t event,
   return t.state;
 }
 
+/* Common configure actions. SCR schedules a new request on the process
+ * thread. Timer-driven retransmissions retain their identifier. */
+static_always_inline pppoe_fsm_state_t
+pppoe_fsm_configure_event (pppoe_fsm_state_t state, pppoe_fsm_event_t event,
+                           u8 *attempts, u8 maximum, u8 *id,
+                           u8 *request_sent, f64 *deadline, f64 now)
+{
+  pppoe_fsm_transition_t t = pppoe_fsm_transition (state, event);
+  state = pppoe_fsm_apply (state, event, attempts, maximum);
+  if (t.actions & PPPOE_FSM_ACT_SCR)
+    {
+      *request_sent = 0;
+      (*id)++;
+      *deadline = now;
+    }
+  return state;
+}
+
 #endif

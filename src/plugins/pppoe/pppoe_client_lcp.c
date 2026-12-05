@@ -233,7 +233,9 @@ lcp_probe_tick (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send, void *ctx)
     lcp->probe_size = clib_min (pppoe_lcp_tx_mru (lcp), lcp->local_mru);
   if (lcp->probe_size < PPPOE_LCP_MRU)
     {
-      lcp->tx_mru_cap = lcp->probe_size;
+      /* The RX MRU is not a proven TX path limit. Without a jumbo
+       * round trip, retain a conservative 1492-byte transmit cap. */
+      lcp->tx_mru_cap = PPPOE_LCP_MRU;
       lcp->probe_done = 1;
       return;
     }
@@ -310,9 +312,9 @@ pppoe_lcp_tick (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
       u8 magic[4];
       clib_memcpy_fast (magic, &lcp->local_magic, sizeof (magic));
       lcp->echo_id++;
-      lcp->echo_pending = 1;
-      lcp_send_packet (send, ctx, LCP_ECHO_REQ, lcp->echo_id,
-                       magic, sizeof (magic));
+      /* Local allocation failure is not a missed peer reply. */
+      lcp->echo_pending = lcp_send_packet (send, ctx, LCP_ECHO_REQ,
+                                           lcp->echo_id, magic, sizeof (magic));
       lcp->echo_deadline = now + lcp->echo_interval;
       return;
     }
@@ -499,8 +501,9 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
           id != lcp->id ||
           n != expected_len || clib_memcmp (expected, options, n))
         return;
-      lcp->state = pppoe_fsm_apply (lcp->state, PPPOE_FSM_RCA,
-                                     &lcp->attempts, lcp->limits.max_configure);
+      lcp->state = pppoe_fsm_configure_event (
+        lcp->state, PPPOE_FSM_RCA, &lcp->attempts, lcp->limits.max_configure,
+        &lcp->id, &lcp->request_sent, &lcp->deadline, now);
       break;
     case LCP_CONF_NAK:
     case LCP_CONF_REJ:
@@ -515,11 +518,9 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
           lcp->state = PPPOE_LCP_FAILED;
           break;
         }
-      lcp->request_sent = 0;
-      lcp->state = pppoe_fsm_apply (lcp->state, PPPOE_FSM_RCN,
-                                     &lcp->attempts, lcp->limits.max_configure);
-      lcp->id++;
-      lcp->deadline = now;
+      lcp->state = pppoe_fsm_configure_event (
+        lcp->state, PPPOE_FSM_RCN, &lcp->attempts, lcp->limits.max_configure,
+        &lcp->id, &lcp->request_sent, &lcp->deadline, now);
       break;
     case LCP_TERM_REQ:
       lcp_send_packet (send, ctx, LCP_TERM_ACK, id, 0, 0);
