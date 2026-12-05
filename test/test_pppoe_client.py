@@ -245,7 +245,9 @@ class TestPPPoEClient(VppTestCase):
             self.vapi.cli(dial)
             token0 = self.find_tag(wan.get_capture(1, timeout=2)[0], 0x0103)
             self.pg_enable_capture(self.pg_interfaces)
-            self.vapi.cli(dial + " instance 1")
+            self.vapi.pppoe_client_dial(
+                sw_if_index=wan.sw_if_index, instance=1
+            )
             token1 = self.find_tag(wan.get_capture(1, timeout=2)[0], 0x0103)
             self.assertNotEqual(token0, token1)
 
@@ -266,20 +268,108 @@ class TestPPPoEClient(VppTestCase):
                 self.assertEqual(req[PPPoE].sessionid, sid)
             self.assertIn("session-id 77", self.vapi.cli(show + " instance 0"))
             self.assertIn("session-id 78", self.vapi.cli(show + " instance 1"))
-            self.assertEqual(len(self.vapi.pppoe_client_dump(
-                sw_if_index=wan.sw_if_index)), 1)
+            rows = self.vapi.pppoe_client_dump(sw_if_index=wan.sw_if_index)
+            self.assertEqual({r.instance: r.session_id for r in rows},
+                             {0: 77, 1: 78})
+            rows = self.vapi.pppoe_client_dump(
+                sw_if_index=wan.sw_if_index, instance=1
+            )
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].session_id, 78)
             padt = (Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8863)
                     / PPPoED(code=0xA7, sessionid=77))
             padi = self.send_and_expect(wan, [padt], wan)[0]
             self.assertEqual(padi[PPPoED].code, 0x09)
             self.assertIn("session-id 0", self.vapi.cli(show + " instance 0"))
             self.assertIn("session-id 78", self.vapi.cli(show + " instance 1"))
+            rows = self.vapi.pppoe_client_dump(sw_if_index=wan.sw_if_index)
+            self.assertEqual({r.instance: r.session_id for r in rows},
+                             {0: 0, 1: 78})
         finally:
             wan.admin_down()
             for instance in (0, 1):
                 if "session-id" in self.vapi.cli(show + f" instance {instance}"):
-                    self.vapi.cli(
-                        f"pppoe client disconnect interface {wan.name} instance {instance}"
+                    self.vapi.pppoe_client_disconnect(
+                        sw_if_index=wan.sw_if_index, instance=instance
+                    )
+
+    def test_instance_api_filters(self):
+        """Configuration, probe offers and events are scoped by instance."""
+        self.create_pg_interfaces(range(1))
+        wan = self.pg0
+        index = wan.sw_if_index
+        wan.admin_down()
+        instances = (1, 2)
+        try:
+            for instance in instances:
+                name = f"ac-{instance}".encode()
+                self.vapi.pppoe_client_config(
+                    sw_if_index=index, instance=instance, is_add=True,
+                    echo_interval=0, echo_failures=3,
+                    ac_name_len=len(name), ac_name=name,
+                )
+            rows = self.vapi.pppoe_client_dump(sw_if_index=index)
+            self.assertEqual({r.instance for r in rows}, set(instances))
+            self.assertTrue(all(r.configured and not r.runtime for r in rows))
+            for instance in instances:
+                row = self.vapi.pppoe_client_dump(
+                    sw_if_index=index, instance=instance
+                )[0]
+                self.assertEqual(bytes(row.configured_ac_name)[:row.configured_ac_name_len],
+                                 f"ac-{instance}".encode())
+
+            self.vapi.want_pppoe_client_events(
+                enable_disable=True, sw_if_index=index, instance=2
+            )
+            self.vapi.collect_events()
+            self.vapi.pppoe_client_discover(sw_if_index=index, instance=1)
+            self.vapi.pppoe_client_discover(sw_if_index=index, instance=2)
+            event = self.vapi.wait_for_event(2, "pppoe_client_event")
+            self.assertEqual((event.sw_if_index, event.instance), (index, 2))
+            self.assertTrue(event.runtime)
+            self.vapi.pppoe_client_discover(
+                sw_if_index=index, instance=1, stop=True
+            )
+            self.vapi.pppoe_client_discover(
+                sw_if_index=index, instance=2, stop=True
+            )
+            event = self.vapi.wait_for_event(2, "pppoe_client_event")
+            self.assertEqual(event.instance, 2)
+            self.assertFalse(event.runtime)
+            self.vapi.want_pppoe_client_events(enable_disable=False)
+
+            wan.admin_up()
+            self.pg_enable_capture(self.pg_interfaces)
+            for instance in instances:
+                self.vapi.pppoe_client_discover(sw_if_index=index, instance=instance)
+            packets = wan.get_capture(2, timeout=2)
+            tokens = [self.find_tag(packet, 0x0103) for packet in packets]
+            self.assertNotEqual(*tokens)
+            for token in tokens:
+                offer = (
+                    Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8863)
+                    / PPPoED(code=7, sessionid=0)
+                    / Raw(self.tag(0x0101) + self.tag(0x0103, token)
+                          + self.tag(0x0102, b"shared-ac"))
+                )
+                self.send_and_assert_no_replies(wan, [offer], timeout=0.2)
+            offers = self.vapi.pppoe_client_offer_dump(sw_if_index=index)
+            self.assertEqual({r.instance for r in offers}, set(instances))
+            self.assertEqual(len(self.vapi.pppoe_client_offer_dump(
+                sw_if_index=index, instance=1)), 1)
+        finally:
+            self.vapi.want_pppoe_client_events(enable_disable=False)
+            for instance in instances:
+                rows = self.vapi.pppoe_client_dump(
+                    sw_if_index=index, instance=instance
+                )
+                if rows and rows[0].runtime:
+                    self.vapi.pppoe_client_discover(
+                        sw_if_index=index, instance=instance, stop=True
+                    )
+                if rows and rows[0].configured:
+                    self.vapi.pppoe_client_config(
+                        sw_if_index=index, instance=instance, is_add=False
                     )
 
     def test_concurrent_vlan_clients(self):

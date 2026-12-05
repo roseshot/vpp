@@ -110,7 +110,9 @@ define pppoe_add_del_cp_reply
   i32 retval;
 };
 
-/** Client configuration is independent of dialing. is_add replaces the full
+/** Client configuration is independent of dialing. The client identity is
+ * (sw_if_index, instance). Instance defaults to zero for control requests.
+ * Instance 0xffffffff is reserved for wildcard filters. is_add replaces the full
  * configuration; deletion requires the dial to be disconnected. Credentials
  * and AC names are byte strings with explicit lengths. Neither credential
  * is included in details. echo_interval 0 disables active LCP probing;
@@ -123,6 +125,7 @@ dont_trace autoreply define pppoe_client_config
   u32 client_index;
   u32 context;
   vl_api_interface_index_t sw_if_index;
+  u32 instance [default=0];
   bool is_add;
   bool default_route;
   u32 echo_interval;
@@ -150,6 +153,7 @@ autoreply define pppoe_client_discover
   u32 client_index;
   u32 context;
   vl_api_interface_index_t sw_if_index;
+  u32 instance [default=0];
   bool stop;
 };
 
@@ -161,6 +165,7 @@ autoreply define pppoe_client_dial
   u32 client_index;
   u32 context;
   vl_api_interface_index_t sw_if_index;
+  u32 instance [default=0];
   bool ac_mac_set;
   vl_api_mac_address_t ac_mac;
   u16 ac_name_len;
@@ -176,6 +181,7 @@ autoreply define pppoe_client_disconnect
   u32 client_index;
   u32 context;
   vl_api_interface_index_t sw_if_index;
+  u32 instance [default=0];
 };
 
 /** Stable external discovery/runtime state, independent of FSM numbering. */
@@ -208,15 +214,16 @@ enum pppoe_client_reason : u8
   PPPOE_CLIENT_REASON_MTU_CHANGED = 12,
 };
 
-/** Filter on access sw_if_index, or ~0 for all clients/probes. */
+/** Filter on access sw_if_index and instance; either may be ~0 (all). */
 define pppoe_client_dump
 {
   u32 client_index;
   u32 context;
   vl_api_interface_index_t sw_if_index [default=0xffffffff];
+  u32 instance [default=0xffffffff];
 };
 
-/** One row per configured or active access interface. A configured-only
+/** One row per configured or active (access interface, instance). A configured-only
  * row has runtime=false. SESSION means PADS received, not IP forwarding.
  * ip4_up/ip6_up identify enabled forwarding. network_sw_if_index is ~0
  * until the first NCP opens. The interface index persists across automatic
@@ -230,6 +237,7 @@ define pppoe_client_details
 {
   u32 context;
   vl_api_interface_index_t sw_if_index;
+  u32 instance;
   vl_api_interface_index_t network_sw_if_index;
   vl_api_pppoe_client_state_t state;
   bool configured;
@@ -287,7 +295,8 @@ define pppoe_client_details
   vl_api_pppoe_client_reason_t last_reason;
 };
 
-/** Subscribe to runtime state changes for one access interface, or ~0.
+/** Subscribe to runtime state changes by access interface and instance.
+ * Either filter may be ~0 to subscribe to all values.
  * The subscription is per API connection; re-enabling replaces its filter.
  * Notifications are best effort and may coalesce transitions. Use dump
  * after subscribing and to resynchronize after a lost notification.
@@ -303,6 +312,7 @@ autoreply define want_pppoe_client_events
   u32 context;
   bool enable_disable;
   vl_api_interface_index_t sw_if_index [default=0xffffffff];
+  u32 instance [default=0xffffffff];
 };
 
 /** Unsolicited runtime snapshot. runtime=false also reports removal. */
@@ -311,6 +321,7 @@ define pppoe_client_event
   u32 client_index;
   u64 sequence;
   vl_api_interface_index_t sw_if_index;
+  u32 instance;
   vl_api_interface_index_t network_sw_if_index;
   vl_api_pppoe_client_state_t state;
   vl_api_pppoe_client_reason_t last_reason;
@@ -330,19 +341,22 @@ define pppoe_client_event
 };
 
 /** All distinct offers for a probe, in arrival order. The filter is the
- * access interface or ~0. No opaque cookie or relay tags are exposed.
+ * access interface and instance (either may be ~0). No opaque cookie or
+ * relay tags are exposed.
  */
 define pppoe_client_offer_dump
 {
   u32 client_index;
   u32 context;
   vl_api_interface_index_t sw_if_index [default=0xffffffff];
+  u32 instance [default=0xffffffff];
 };
 
 define pppoe_client_offer_details
 {
   u32 context;
   vl_api_interface_index_t sw_if_index;
+  u32 instance;
   vl_api_mac_address_t ac_mac;
   u16 ac_name_len;
   u8 ac_name[1490];

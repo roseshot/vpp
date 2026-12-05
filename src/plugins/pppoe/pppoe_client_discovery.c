@@ -1229,6 +1229,9 @@ pppoe_client_configure (vlib_main_t *vm, u32 sw_if_index, u32 instance,
                         const pppoe_client_config_t *cfg, u8 is_del)
 {
   ASSERT (vlib_get_thread_index () == 0);
+  if (instance == ~0U)
+    return clib_error_return_code (0, VNET_API_ERROR_INVALID_VALUE, 0,
+                                   "reserved client instance");
   discovery_client_t *c = discovery_find (sw_if_index, instance);
   client_config_entry_t *entry = config_find (sw_if_index, instance);
   if (c && c->dial)
@@ -1390,6 +1393,9 @@ clib_error_t *
 pppoe_client_discover (vlib_main_t *vm, u32 sw_if_index, u32 instance, u8 stop)
 {
   ASSERT (vlib_get_thread_index () == 0);
+  if (instance == ~0U)
+    return clib_error_return_code (0, VNET_API_ERROR_INVALID_VALUE, 0,
+                                   "reserved client instance");
   discovery_client_t *c = discovery_find (sw_if_index, instance);
   if (stop)
     {
@@ -1416,6 +1422,9 @@ pppoe_client_dial (vlib_main_t *vm, u32 sw_if_index, u32 instance,
                    const pppoe_client_ac_t *ac)
 {
   ASSERT (vlib_get_thread_index () == 0);
+  if (instance == ~0U)
+    return clib_error_return_code (0, VNET_API_ERROR_INVALID_VALUE, 0,
+                                   "reserved client instance");
   pppoe_client_config_t defaults = PPPOE_CLIENT_CONFIG_DEFAULTS;
   client_config_entry_t *entry = config_find (sw_if_index, instance);
   const pppoe_client_config_t *cfg = entry ? &entry->cfg : &defaults;
@@ -1431,6 +1440,9 @@ clib_error_t *
 pppoe_client_disconnect (vlib_main_t *vm, u32 sw_if_index, u32 instance)
 {
   ASSERT (vlib_get_thread_index () == 0);
+  if (instance == ~0U)
+    return clib_error_return_code (0, VNET_API_ERROR_INVALID_VALUE, 0,
+                                   "reserved client instance");
   discovery_client_t *c = discovery_find (sw_if_index, instance);
   if (!c || !c->dial)
     return clib_error_return_code (0, VNET_API_ERROR_NO_SUCH_ENTRY, 0,
