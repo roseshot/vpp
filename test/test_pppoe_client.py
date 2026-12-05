@@ -159,6 +159,22 @@ class TestPPPoEClient(VppTestCase):
             self.vapi.pppoe_client_config(sw_if_index=index, is_add=False)
         self.assertEqual(self.vapi.pppoe_client_dump(sw_if_index=index), [])
 
+    def test_client_timer_field_widths(self):
+        """Existing API accepts timer values beyond the former policy caps."""
+        self.create_pg_interfaces(range(1))
+        wan = self.pg0
+        wan.admin_down()
+        self.vapi.pppoe_client_config(
+            sw_if_index=wan.sw_if_index, is_add=True,
+            echo_interval=3601, echo_failures=3, restart_time=61,
+        )
+        try:
+            row = self.vapi.pppoe_client_dump(sw_if_index=wan.sw_if_index)[0]
+            self.assertEqual(row.echo_interval, 3601)
+            self.assertEqual(row.restart_time, 61)
+        finally:
+            self.vapi.pppoe_client_config(sw_if_index=wan.sw_if_index, is_add=False)
+
     def test_client_configuration(self):
         """Configuration does not dial and is retained by disconnect."""
         self.create_pg_interfaces(range(1))
@@ -530,6 +546,10 @@ class TestPPPoEClient(VppTestCase):
         """Discovery, LCP and PAP authentication"""
         self.native_discovery(0xC023)
 
+    def test_native_pap_empty_password(self):
+        """PAP permits a zero-length password in the existing API layout."""
+        self.native_discovery(0xC023, pap_empty_password=True)
+
     def test_native_chap(self):
         """Discovery, LCP and CHAP-MD5 (requires a VNET MD5 engine)"""
         self.native_discovery(0xC223)
@@ -615,6 +635,10 @@ class TestPPPoEClient(VppTestCase):
         """Echo Code-Reject disables probing and retains a safe MTU."""
         self.native_discovery(jumbo=True, jumbo_reject=True)
 
+    def test_lcp_small_mru_and_appended_nak(self):
+        """Accept a 64-byte MRU proposal and ignore appended Nak options."""
+        self.native_discovery(lcp_options="small-mru")
+
     def test_lcp_restart_counter(self):
         """Valid Naks do not consume the retransmission budget."""
         self.native_discovery(lcp_options="counter")
@@ -635,7 +659,7 @@ class TestPPPoEClient(VppTestCase):
                          iid_collision=False, jumbo=False,
                          jumbo_fallback=False, jumbo_reject=False,
                          chain_padding=False, jumbo_mru=1500,
-                         peer_default_mru=False):
+                         peer_default_mru=False, pap_empty_password=False):
         self.create_pg_interfaces(range(2))
         wan, lan = self.pg_interfaces
         wan.admin_up()
@@ -656,7 +680,9 @@ class TestPPPoEClient(VppTestCase):
         if service_name:
             config_cmd += " service-name " + service_name.decode("ascii")
         if auth:
-            config_cmd += " username test-user password test-secret"
+            config_cmd += " username test-user"
+            if not pap_empty_password:
+                config_cmd += " password test-secret"
         if probe:
             self.vapi.cli(f"pppoe client discover interface {wan.name}")
         else:
@@ -774,6 +800,24 @@ class TestPPPoEClient(VppTestCase):
                 self.assertNotEqual(payload[3], local_id)
                 self.assertEqual(payload[4:6], b"\x00\x04")
                 local_id, options, local_magic = payload[3], b"", b"\0" * 4
+            elif lcp_options == "small-mru":
+                # Restore the normal MRU before opening either NCP.
+                small = b"\x01\x04" + struct.pack("!H", 64)
+                normal = b"\x01\x04" + struct.pack("!H", mru)
+                for nak, expected in ((small, small),
+                                      (b"\x63\x02", small),
+                                      (normal, normal)):
+                    packet = self.send_and_expect(
+                        wan, [control(3, local_id, nak)], wan)[0]
+                    payload = bytes(packet[PPPoE].payload)
+                    self.assertEqual(payload[:3], b"\xc0\x21\x01")
+                    self.assertNotEqual(payload[3], local_id)
+                    self.assertEqual(payload[6:10], expected)
+                    local_id, options = payload[3], payload[6:16]
+                peer_small = control(1, 89, small)
+                packet = self.send_and_expect(wan, [peer_small], wan)[0]
+                self.assertEqual(bytes(packet[PPPoE].payload)[:10],
+                                 b"\xc0\x21\x02\x59\x00\x08" + small)
             elif lcp_options == "counter":
                 # More valid replies than Max-Configure must not exhaust the
                 # retransmission counter; keep the final MRU at 1492.
@@ -858,9 +902,9 @@ class TestPPPoEClient(VppTestCase):
                 request = self.send_and_expect(wan, [local_ack], wan)[0]
                 payload = bytes(request[PPPoE].payload)
                 self.assertEqual(payload[:3], b"\xc0\x23\x01")
-                self.assertEqual(
-                    payload[6:28], b"\x09test-user\x0btest-secret"
-                )
+                expected_auth = (b"\x09test-user\x00" if pap_empty_password
+                                 else b"\x09test-user\x0btest-secret")
+                self.assertEqual(payload[6:6 + len(expected_auth)], expected_auth)
                 # Drop the first request's reply: RFC 1334 requires a new ID.
                 self.pg_enable_capture(self.pg_interfaces)
                 retry = wan.get_capture(1, timeout=5)[0]
@@ -947,7 +991,8 @@ class TestPPPoEClient(VppTestCase):
             ip4_option = b"\x03\x06\xc0\x00\x02\x02"
             dns_option = b"\x81\x06\xc0\x00\x02\x35"
             new_req = self.send_and_expect(
-                wan, [ncp_packet(0x8021, 3, ipcp[3], ip4_option + dns_option)], wan
+                wan, [ncp_packet(0x8021, 3, ipcp[3],
+                                 ip4_option + dns_option + b"\x63\x02")], wan
             )[0]
             new_ipcp = bytes(new_req[PPPoE].payload)
             self.assertEqual(new_ipcp[6:12], ip4_option)

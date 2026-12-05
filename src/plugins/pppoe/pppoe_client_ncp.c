@@ -72,19 +72,33 @@ ncp_adjust_ipcp (pppoe_ncp_t *ncp, const u8 *opt, u16 len, int reject)
 {
   u8 expected[18], local[4], dns[2][4], mask = ncp->dns_mask;
   u8 total = ncp_option (ncp, expected), offset = 0;
-  u8 address_rejected = 0;
+  u8 address_rejected = 0, appended = 0;
   clib_memcpy_fast (local, ncp->local, 4);
   clib_memcpy_fast (dns, ncp->dns, sizeof (dns));
   if (!len)
     return 0;
   while (len)
     {
-      if (len < 6 || opt[1] != 6)
+      if (len < 2 || opt[1] < 2 || opt[1] > len)
         return 0;
-      u8 i = offset;
+      u8 size = opt[1], i = offset;
       while (i < total && expected[i] != opt[0])
         i += 6;
-      if (i == total || (reject && clib_memcmp (opt, expected + i, 6)))
+      if (i == total)
+        {
+          if (reject)
+            return 0;
+          for (u8 j = 0; j < total; j += 6)
+            if (expected[j] == opt[0])
+              return 0;
+          /* Ignore unrequested options appended to a valid Nak. */
+          appended = 1;
+          opt += size;
+          len -= size;
+          continue;
+        }
+      if (appended || size != 6 ||
+          (reject && clib_memcmp (opt, expected + i, 6)))
         return 0;
       offset = i + 6;
       if (opt[0] == 3)
@@ -294,8 +308,19 @@ ncp_peer_request (pppoe_ncp_t *ncp, u8 id, const u8 *data, u16 len,
     }
   else if (bad_value)
     {
-      /* A client has no authority to allocate an IPv4 address to the AC. */
-      ncp_send (ncp, send, ctx, NCP_CONF_REJ, id, data, len);
+      /* Suggest a known acceptable address, never invent one for the AC. */
+      if (ncp->nak_count < ncp->limits.max_failure &&
+          ncp_value_valid (ncp, ncp->peer) &&
+          clib_memcmp (ncp->peer, ncp->local, 4) &&
+          clib_memcmp (ncp->peer, peer, 4))
+        {
+          u8 suggested[6] = { 3, 6 };
+          clib_memcpy_fast (suggested + 2, ncp->peer, 4);
+          if (ncp_send (ncp, send, ctx, NCP_CONF_NAK, id, suggested, 6))
+            ncp->nak_count++;
+        }
+      else
+        ncp_send (ncp, send, ctx, NCP_CONF_REJ, id, data, len);
     }
   else if (ncp_send (ncp, send, ctx, NCP_CONF_ACK, id, data, len))
     {

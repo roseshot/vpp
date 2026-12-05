@@ -6,6 +6,8 @@
 
 #define PPPOE_PAP_PROTOCOL 0xc023
 #define PPPOE_CHAP_PROTOCOL 0xc223
+#define PPPOE_AUTH_ALLOW_PAP  (1 << 0)
+#define PPPOE_AUTH_ALLOW_CHAP (1 << 1)
 
 typedef enum
 {

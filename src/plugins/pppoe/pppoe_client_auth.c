@@ -43,15 +43,14 @@ pppoe_auth_start (pppoe_auth_t *auth, u16 protocol, f64 now)
   auth->protocol = protocol;
   if (!protocol)
     auth->state = PPPOE_AUTH_COMPLETE;
-  else if (!vec_len (auth->username) || !vec_len (auth->secret) ||
-           vec_len (auth->username) > 255 || vec_len (auth->secret) > 255)
-    auth->state = PPPOE_AUTH_FAILED;
-  else if (protocol == PPPOE_PAP_PROTOCOL)
+  else if (protocol == PPPOE_PAP_PROTOCOL &&
+           vec_len (auth->username) <= 255 && vec_len (auth->secret) <= 255)
     {
       auth->state = PPPOE_AUTH_PAP_WAIT;
       auth->deadline = now;
     }
-  else if (protocol == PPPOE_CHAP_PROTOCOL)
+  else if (protocol == PPPOE_CHAP_PROTOCOL && vec_len (auth->username) &&
+           vec_len (auth->secret))
     {
       auth->state = PPPOE_AUTH_CHAP_CHALLENGE;
       auth->deadline = now + AUTH_TIMEOUT * AUTH_MAX_REQUESTS;
@@ -101,9 +100,11 @@ pppoe_auth_tick (pppoe_auth_t *auth, f64 now,
     }
   u8 *payload = 0;
   vec_add1 (payload, (u8) vec_len (auth->username));
-  vec_add (payload, auth->username, vec_len (auth->username));
+  if (vec_len (auth->username))
+    vec_add (payload, auth->username, vec_len (auth->username));
   vec_add1 (payload, (u8) vec_len (auth->secret));
-  vec_add (payload, auth->secret, vec_len (auth->secret));
+  if (vec_len (auth->secret))
+    vec_add (payload, auth->secret, vec_len (auth->secret));
   /* RFC 1334 section 2.2.1: every request gets a new identifier. */
   u8 id = auth->id + 1;
   if (auth_packet (send, ctx, PPPOE_PAP_PROTOCOL, 1, id, payload,

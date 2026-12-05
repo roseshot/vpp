@@ -124,6 +124,7 @@ enum
   DISC_MAX_PENDING = 128,
   DISC_MAX_PAYLOAD = 1494,
   DISC_MAX_PADI_TAGS = 1478,
+  /* Also the fixed capacity of pppoe_client_config/details in the API. */
   DISC_MAX_SERVICE = 1456,
   DISC_OFFER_LIFETIME = 15,
   DISC_MAX_OFFERS = 32,
@@ -478,7 +479,8 @@ static void
 discovery_protocol_reject (discovery_client_t *c, const u8 *payload,
                            u16 len)
 {
-  if (c->lcp.rejected_codes & (1U << 8))
+  if ((c->lcp.rejected_codes & (1U << 8)) ||
+      pppoe_lcp_tx_mru (&c->lcp) < 6)
     return;
   u8 *packet = 0;
   u16 n = clib_min (len, pppoe_lcp_tx_mru (&c->lcp) - 4);
@@ -549,11 +551,16 @@ discovery_ncp_sync (discovery_client_t *c)
   if (!pppoe_lcp_probe_ready (&c->lcp))
     return;
   if (c->ipcp.state == PPPOE_NCP_DOWN)
-    pppoe_ncp_start (&c->ipcp, PPPOE_IPCP_PROTOCOL, c->local);
+    {
+      pppoe_ncp_start (&c->ipcp, PPPOE_IPCP_PROTOCOL, c->local);
+      /* RFC 791: IPv4 must support a 68-octet datagram. */
+      if (c->lcp.local_mru < 68 || pppoe_lcp_tx_mru (&c->lcp) < 68)
+        c->ipcp.state = PPPOE_NCP_FAILED;
+    }
   if (c->ipv6cp.state == PPPOE_NCP_DOWN)
     {
       pppoe_ncp_start (&c->ipv6cp, PPPOE_IPV6CP_PROTOCOL, c->local);
-      if (c->lcp.local_mru < 1280 || c->lcp.peer_mru < 1280)
+      if (c->lcp.local_mru < 1280 || pppoe_lcp_tx_mru (&c->lcp) < 1280)
         c->ipv6cp.state = PPPOE_NCP_FAILED;
     }
   c->ipcp.peer_mru = c->ipv6cp.peer_mru = pppoe_lcp_tx_mru (&c->lcp);
@@ -1294,16 +1301,15 @@ pppoe_client_configure (vlib_main_t *vm, u32 sw_if_index, u32 instance,
   error = client_check_ac (&cfg->ac);
   if (error)
     return error;
-  if (!!vec_len (cfg->username) != !!vec_len (cfg->password) ||
-      vec_len (cfg->username) > 255 || vec_len (cfg->password) > 255)
+  /* Existing API credential capacity; either PAP field may be empty. */
+  if (vec_len (cfg->username) > 255 || vec_len (cfg->password) > 255)
     return clib_error_return_code (0, VNET_API_ERROR_INVALID_VALUE, 0,
-                                   "expected username and password (1..255 bytes)");
-  if (!cfg->echo_failures || cfg->echo_failures > 255 ||
-      cfg->echo_interval > 3600)
+                                   "credentials exceed API capacity (255 bytes each)");
+  if (!cfg->echo_failures || cfg->echo_failures > 255)
     return clib_error_return_code (0, VNET_API_ERROR_INVALID_VALUE, 0,
                                    "invalid echo interval or failure count");
 
-  if (!cfg->limits.restart_time || cfg->limits.restart_time > 60 ||
+  if (!cfg->limits.restart_time ||
       !cfg->limits.max_configure || !cfg->limits.max_terminate ||
       !cfg->limits.max_failure)
     return clib_error_return_code (0, VNET_API_ERROR_INVALID_VALUE, 0,
@@ -1397,7 +1403,11 @@ client_start (vlib_main_t *vm, u32 sw_if_index, u32 instance, u8 dial,
   pppoe_auth_free (&c->auth);
   c->auth.username = vec_dup (cfg->username);
   c->auth.secret = vec_dup (cfg->password);
-  c->lcp.auth_supported = !!vec_len (cfg->username);
+  c->lcp.auth_supported = 0;
+  if (vec_len (cfg->username) || vec_len (cfg->password))
+    c->lcp.auth_supported |= PPPOE_AUTH_ALLOW_PAP;
+  if (vec_len (cfg->username) && vec_len (cfg->password))
+    c->lcp.auth_supported |= PPPOE_AUTH_ALLOW_CHAP;
   c->lcp.echo_interval = cfg->echo_interval;
   c->lcp.echo_failures = cfg->echo_failures;
   c->lcp.limits = c->ipcp.limits = c->ipv6cp.limits = cfg->limits;
@@ -1514,7 +1524,7 @@ static void
 client_show_config (vlib_main_t *vm, const pppoe_client_config_t *cfg)
 {
   vlib_cli_output (vm, "  config authentication %s default-route %s echo-interval %u echo-failures %u",
-                   vec_len (cfg->username) ? "configured" : "none",
+                   (vec_len (cfg->username) || vec_len (cfg->password)) ? "configured" : "none",
                    cfg->default_route ? "yes" : "no",
                    cfg->echo_interval, cfg->echo_failures);
   vlib_cli_output (vm, "  restart-time %u max-configure %u max-terminate %u max-failure %u",
@@ -1651,7 +1661,8 @@ client_status_emit (vlib_main_t *vm, const client_config_entry_t *entry,
     {
       status.configured = 1;
       status.configured_ac = entry->cfg.ac;
-      status.authentication_configured = !!vec_len (entry->cfg.username);
+      status.authentication_configured = !!(vec_len (entry->cfg.username) ||
+                                           vec_len (entry->cfg.password));
       status.default_route = entry->cfg.default_route;
       status.echo_interval = entry->cfg.echo_interval;
       status.echo_failures = entry->cfg.echo_failures;
@@ -1676,7 +1687,7 @@ client_status_emit (vlib_main_t *vm, const client_config_entry_t *entry,
         }
       if (c->dial)
         {
-          status.authentication_configured = !!vec_len (c->auth.username);
+          status.authentication_configured = !!c->lcp.auth_supported;
           status.default_route = c->network.default_route;
           status.echo_interval = c->lcp.echo_interval;
           status.echo_failures = c->lcp.echo_failures;

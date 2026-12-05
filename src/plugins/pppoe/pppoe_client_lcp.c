@@ -24,7 +24,6 @@ enum
   LCP_OPT_MRU = 1,
   LCP_OPT_AUTH = 3,
   LCP_OPT_MAGIC = 5,
-  LCP_MIN_MRU = 128,
 };
 
 static u16
@@ -117,8 +116,9 @@ lcp_adjust_options (pppoe_lcp_t *lcp, const u8 *data, u16 len, int reject)
               else
                 {
                   mru = lcp_u16 (data + 2);
-                  if (mru < LCP_MIN_MRU || mru > lcp->max_mru)
+                  if (!mru)
                     return 0;
+                  mru = clib_min (mru, lcp->max_mru);
                 }
             }
           else if (data[0] == LCP_OPT_MAGIC)
@@ -137,8 +137,7 @@ lcp_adjust_options (pppoe_lcp_t *lcp, const u8 *data, u16 len, int reject)
       data += n;
       len -= n;
     }
-  if (!seen_mru && !seen_magic)
-    return 0;
+  /* An appended-only Nak is valid; unsupported suggestions may be ignored. */
   if (!magic_enabled)
     magic = 0;
   else if (magic_changed &&
@@ -293,7 +292,8 @@ pppoe_lcp_tick (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
           lcp_probe_tick (lcp, now, send, ctx);
           return;
         }
-      if (!lcp->echo_interval || (lcp->rejected_codes & (1U << LCP_ECHO_REQ)))
+      if (!lcp->echo_interval || (lcp->rejected_codes & (1U << LCP_ECHO_REQ)) ||
+          pppoe_lcp_tx_mru (lcp) < 8 || lcp->local_mru < 8)
         return;
       if (!lcp->echo_deadline)
         {
@@ -360,7 +360,7 @@ lcp_peer_request (pppoe_lcp_t *lcp, u8 id, const u8 *data, u16 len,
         {
           have_mru = 1;
           peer_mru = lcp_u16 (p + 2);
-          if (peer_mru < LCP_MIN_MRU || peer_mru > lcp->max_mru)
+          if (!peer_mru || peer_mru > lcp->max_mru)
             {
               u8 opt[4] = { LCP_OPT_MRU, 4, lcp->max_mru >> 8,
                             lcp->max_mru & 0xff };
@@ -374,11 +374,17 @@ lcp_peer_request (pppoe_lcp_t *lcp, u8 id, const u8 *data, u16 len,
           auth = lcp_u16 (p + 2);
           if (!lcp->auth_supported)
             vec_add (reject, p, n);
-          else if (!((n == 4 && auth == PPPOE_PAP_PROTOCOL) ||
-                     (n == 5 && auth == PPPOE_CHAP_PROTOCOL && p[4] == 5)))
+          else if (!((n == 4 && auth == PPPOE_PAP_PROTOCOL &&
+                      (lcp->auth_supported & PPPOE_AUTH_ALLOW_PAP)) ||
+                     (n == 5 && auth == PPPOE_CHAP_PROTOCOL && p[4] == 5 &&
+                      (lcp->auth_supported & PPPOE_AUTH_ALLOW_CHAP))))
             {
-              u8 opt[5] = { LCP_OPT_AUTH, 5, 0xc2, 0x23, 5 };
-              vec_add (nak, opt, sizeof (opt));
+              u8 chap[5] = { LCP_OPT_AUTH, 5, 0xc2, 0x23, 5 };
+              u8 pap[4] = { LCP_OPT_AUTH, 4, 0xc0, 0x23 };
+              if (lcp->auth_supported & PPPOE_AUTH_ALLOW_CHAP)
+                vec_add (nak, chap, sizeof (chap));
+              else
+                vec_add (nak, pap, sizeof (pap));
               vec_add (unacceptable, p, n);
             }
         }
@@ -543,6 +549,7 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
       break;
     case LCP_ECHO_REQ:
       if (lcp->state == PPPOE_LCP_OPENED && n >= 4 &&
+          pppoe_lcp_packet_limit (lcp, LCP_ECHO_REPLY, 1) >= 8 &&
           !(lcp->rejected_codes & (1U << LCP_ECHO_REPLY)))
         {
           u8 *reply = 0;
