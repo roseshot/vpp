@@ -598,6 +598,15 @@ class TestPPPoEClient(VppTestCase):
         """RFC 4638 accepts a supported payload other than 1500."""
         self.native_discovery(jumbo=True, jumbo_mru=1600)
 
+    def test_chained_jumbo_mru_probe(self):
+        """A 9000-byte Echo traverses chained control-plane buffers."""
+        self.native_discovery(jumbo=True, jumbo_mru=9000)
+
+    def test_jumbo_mru_default(self):
+        """Discovery does not change the default PPP MRU without LCP MRU."""
+        self.native_discovery(jumbo=True, jumbo_mru=4096,
+                              lcp_options="reject", peer_default_mru=True)
+
     def test_jumbo_mru_fallback(self):
         """A failed jumbo Echo falls back to a 1492-byte transmit cap."""
         self.native_discovery(jumbo=True, jumbo_fallback=True)
@@ -625,7 +634,8 @@ class TestPPPoEClient(VppTestCase):
                          ncp_term_ack=False, control_mru=False,
                          iid_collision=False, jumbo=False,
                          jumbo_fallback=False, jumbo_reject=False,
-                         chain_padding=False, jumbo_mru=1500):
+                         chain_padding=False, jumbo_mru=1500,
+                         peer_default_mru=False):
         self.create_pg_interfaces(range(2))
         wan, lan = self.pg_interfaces
         wan.admin_up()
@@ -822,6 +832,8 @@ class TestPPPoEClient(VppTestCase):
             peer_options = (b"\x01\x04" + struct.pack(
                 "!H", 1280 if control_mru else mru
             ) + b"\x05\x06" + peer_magic)
+            if peer_default_mru:
+                peer_options = peer_options[4:]
             if auth == 0xC023:
                 peer_options += b"\x03\x04\xc0\x23"
             elif auth == 0xC223:
@@ -876,10 +888,11 @@ class TestPPPoEClient(VppTestCase):
             else:
                 auth_done = local_ack
             if jumbo:
+                negotiated_mru = 1500 if peer_default_mru else mru
                 probe_pkt = self.send_and_expect(wan, [auth_done], wan, n_rx=1)[0]
                 payload = bytes(probe_pkt[PPPoE].payload)
                 self.assertEqual(payload[:3], b"\xc0\x21\x09")
-                self.assertEqual(struct.unpack("!H", payload[4:6])[0], mru)
+                self.assertEqual(struct.unpack("!H", payload[4:6])[0], negotiated_mru)
                 pending = self.vapi.pppoe_client_dump(sw_if_index=wan.sw_if_index)[0]
                 self.assertFalse(pending.ip4_up or pending.ip6_up)
                 if jumbo_fallback:
@@ -997,12 +1010,16 @@ class TestPPPoEClient(VppTestCase):
             self.assertGreaterEqual(row.pads_rx, 1)
             name = state.split("network-interface ", 1)[1].split()[0]
             if jumbo:
+                self.assertEqual(row.max_mru, mru)
+                self.assertEqual(row.peer_mru, negotiated_mru)
+                if peer_default_mru:
+                    self.assertEqual(row.local_mru, 1500)
                 interfaces = self.vapi.sw_interface_dump(
                     sw_if_index=row.network_sw_if_index
                 )
                 self.assertEqual(
                     interfaces[0].mtu[0],
-                    1492 if jumbo_fallback or jumbo_reject else mru,
+                    1492 if jumbo_fallback or jumbo_reject else negotiated_mru,
                 )
             addresses = self.vapi.cli("show interface address")
             self.assertIn(name, addresses)

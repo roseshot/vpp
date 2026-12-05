@@ -112,7 +112,7 @@ lcp_adjust_options (pppoe_lcp_t *lcp, const u8 *data, u16 len, int reject)
               if (reject)
                 {
                   mru_enabled = 0;
-                  mru = lcp->max_mru;
+                  mru = pppoe_lcp_default_mru (lcp);
                 }
               else
                 {
@@ -157,10 +157,10 @@ lcp_send_packet (pppoe_lcp_send_fn send, void *ctx, u8 code, u8 id,
                  const u8 *data, u16 len)
 {
   u8 *packet = 0;
-  u16 total = len + 4;
-  u8 header[4] = { code, id, total >> 8, total & 0xff };
+  u32 total = (u32) len + 4;
   if (total > PPPOE_LCP_MAX_MRU)
     return 0;
+  u8 header[4] = { code, id, total >> 8, total & 0xff };
   vec_add (packet, header, sizeof (header));
   if (len)
     vec_add (packet, data, len);
@@ -193,7 +193,7 @@ pppoe_lcp_start (pppoe_lcp_t *lcp)
   lcp->state = PPPOE_LCP_REQ_SENT;
   lcp->max_mru = max_mru ? max_mru : PPPOE_LCP_MRU;
   lcp->local_mru = lcp->max_mru;
-  lcp->peer_mru = lcp->max_mru;
+  lcp->peer_mru = pppoe_lcp_default_mru (lcp);
   lcp->request_mru = 1;
   lcp->request_magic = 1;
   lcp->magic_seed = magic_seed ^ (u32) cycles ^ (u32) (cycles >> 32) ^
@@ -251,11 +251,14 @@ lcp_probe_tick (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send, void *ctx)
           return;
         }
     }
-  u8 data[PPPOE_LCP_MAX_MRU - 4] = { 0 };
+  u8 *data = 0;
+  vec_validate (data, lcp->probe_size - 5);
+  clib_memset (data, 0, vec_len (data));
   clib_memcpy_fast (data, &lcp->local_magic, 4);
   lcp->probe_id = ++lcp->echo_id;
   lcp->probe_pending = lcp_send_packet (
-    send, ctx, LCP_ECHO_REQ, lcp->probe_id, data, lcp->probe_size - 4);
+    send, ctx, LCP_ECHO_REQ, lcp->probe_id, data, vec_len (data));
+  vec_free (data);
   lcp->probe_attempts++;
   lcp->probe_deadline = now + lcp->limits.restart_time;
 }
@@ -343,7 +346,7 @@ lcp_peer_request (pppoe_lcp_t *lcp, u8 id, const u8 *data, u16 len,
   u32 suggested_magic = 0;
   u8 have_mru = 0, have_magic = 0, have_auth = 0;
   u16 auth = 0;
-  u16 peer_mru = lcp->max_mru;
+  u16 peer_mru = pppoe_lcp_default_mru (lcp);
   u32 magic = 0;
   const u8 *p = data;
   u16 remaining = len;

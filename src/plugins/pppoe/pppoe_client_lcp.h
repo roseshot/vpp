@@ -7,9 +7,9 @@
 
 #define PPPOE_LCP_PROTOCOL 0xc021
 #define PPPOE_LCP_MRU 1492
-/* A single control buffer bounds the implementation; discovery also
- * checks the actual buffer capacity and access MTU. */
-#define PPPOE_LCP_MAX_MRU 2000
+/* RFC 2516: PPPoE Length includes the two-byte PPP Protocol field. */
+#define PPPOE_LCP_MAX_MRU (0xffffU - 2)
+#define PPPOE_PPP_DEFAULT_MRU 1500
 
 /* The negotiation subset of RFC 1661: both directions must be acknowledged
  * independently. The enclosing discovery process owns state and timers.
@@ -68,11 +68,18 @@ typedef struct
 /* The callback copies payload synchronously. Return nonzero on success. */
 typedef int (*pppoe_lcp_send_fn) (void *ctx, const u8 *data, u16 length);
 
-/* Codes 1-7 use the discovery limit, not a negotiated small MRU. */
+/* RFC 1661 sections 5 and 6.1: default PPP MRU, bounded by discovery. */
+static_always_inline u16
+pppoe_lcp_default_mru (const pppoe_lcp_t *lcp)
+{
+  return clib_min (lcp->max_mru, PPPOE_PPP_DEFAULT_MRU);
+}
+
+/* Codes 1-7 are sent as if no options had been negotiated. */
 static_always_inline u16
 pppoe_lcp_packet_limit (const pppoe_lcp_t *lcp, u8 code, u8 transmit)
 {
-  u16 limit = code >= 1 && code <= 7 ? lcp->max_mru :
+  u16 limit = code >= 1 && code <= 7 ? pppoe_lcp_default_mru (lcp) :
                 (transmit ? lcp->peer_mru : lcp->local_mru);
   return transmit && lcp->tx_mru_cap ? clib_min (limit, lcp->tx_mru_cap) :
                                       limit;

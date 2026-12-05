@@ -286,11 +286,10 @@ discovery_access_payload (discovery_client_t *c)
   u32 overhead = 8 + l2 - sizeof (ethernet_header_t);
   u32 hw_mtu = vnet_hw_interface_get_mtu (vnm, hw->hw_if_index);
   u32 sw_mtu = vnet_sw_interface_get_mtu (vnm, c->sw_if_index, VNET_MTU_L3);
-  u32 buffer_size = vlib_buffer_get_default_data_size (vlib_get_main ());
-  if (hw_mtu <= overhead || sw_mtu <= 8 || buffer_size <= l2 + 8)
+  if (hw_mtu <= overhead || sw_mtu <= 8)
     return PPPOE_LCP_MRU;
   u32 payload = clib_min (hw_mtu - overhead, sw_mtu - 8);
-  payload = clib_min (payload, buffer_size - l2 - 8);
+  payload = clib_min (payload, PPPOE_LCP_MAX_MRU);
   return clib_max (PPPOE_LCP_MRU, clib_min (payload, c->requested_payload));
 }
 
@@ -426,8 +425,9 @@ discovery_ppp_send (void *ctx, u16 protocol, const u8 *data, u16 len)
   if (!rewrite)
     return 0;
   u32 l2_len = vec_len (rewrite);
-  u32 length = l2_len + sizeof (pppoe_header_t) + len;
-  if (length > vlib_buffer_get_default_data_size (vm) ||
+  u32 header_len = l2_len + sizeof (pppoe_header_t);
+  if (len > PPPOE_LCP_MAX_MRU ||
+      header_len > vlib_buffer_get_default_data_size (vm) ||
       vlib_buffer_alloc (vm, &bi, 1) != 1)
     {
       vec_free (rewrite);
@@ -436,7 +436,8 @@ discovery_ppp_send (void *ctx, u16 protocol, const u8 *data, u16 len)
 
   vlib_buffer_t *b = vlib_get_buffer (vm, bi);
   b->current_data = 0;
-  b->current_length = length;
+  vlib_buffer_chain_init (b);
+  b->current_length = header_len;
   vnet_buffer (b)->sw_if_index[VLIB_RX] = 0;
   vnet_buffer (b)->sw_if_index[VLIB_TX] = c->sw_if_index;
   u8 *packet = vlib_buffer_get_current (b);
@@ -448,7 +449,14 @@ discovery_ppp_send (void *ctx, u16 protocol, const u8 *data, u16 len)
   ph->session_id = clib_host_to_net_u16 (c->session_id);
   ph->length = clib_host_to_net_u16 (len + 2);
   ph->ppp_proto = clib_host_to_net_u16 (protocol);
-  clib_memcpy_fast (ph + 1, data, len);
+  /* Free the partial chain on allocation failure; the PPP timer retries. */
+  vlib_buffer_t *last = b;
+  if (len && vlib_buffer_chain_append_data_with_alloc (
+               vm, b, &last, (void *) data, len) != len)
+    {
+      vlib_buffer_free (vm, &bi, 1);
+      return 0;
+    }
   vlib_frame_t *f = vnet_get_frame_to_sw_interface (vnm, c->sw_if_index);
   ((u32 *) vlib_frame_vector_args (f))[0] = bi;
   f->n_vectors = 1;
@@ -750,12 +758,13 @@ discovery_rx (vlib_main_t *vm, uword event)
   discovery_header_t *ph;
   u16 len, sid, type;
   u32 l2_len;
-  u8 *tags = 0, *ac_name = 0;
+  u8 *tags = 0, *ac_name = 0, *linear_payload = 0;
+  const u8 *payload;
   u16 max_payload = PPPOE_LCP_MRU, error_tag = 0;
 
   if (!pppoe_client_discovery_enabled (sw_if_index) ||
       b->current_length < sizeof (*eth) + sizeof (*ph) ||
-      (b->flags & VLIB_BUFFER_NEXT_PRESENT) || (eth->src_address[0] & 1))
+      (eth->src_address[0] & 1))
     goto done;
 
   if (!pppoe_client_parse_l2 (eth, b->current_length, &type, &l2_len) ||
@@ -764,17 +773,48 @@ discovery_rx (vlib_main_t *vm, uword event)
   ph = (void *) ((u8 *) eth + l2_len);
   len = clib_net_to_host_u16 (ph->length);
   sid = clib_net_to_host_u16 (ph->session_id);
+  u32 header_len = l2_len + sizeof (*ph);
   if (ph->ver_type != PPPOE_VER_TYPE ||
-      len > b->current_length - l2_len - sizeof (*ph))
+      len > vlib_buffer_length_in_chain (vm, b) - header_len)
     goto done;
   if (type == ETHERNET_TYPE_PPPOE_SESSION)
-    c = discovery_find_session (sw_if_index, eth->src_address, sid);
-  else if (type == ETHERNET_TYPE_PPPOE_DISCOVERY && len <= DISC_MAX_PAYLOAD)
+    {
+      c = discovery_find_session (sw_if_index, eth->src_address, sid);
+      /* Bound scratch allocation by the selected session. */
+      if (!c || len > (u32) c->lcp.max_mru + 2)
+        goto done;
+    }
+  else if (type != ETHERNET_TYPE_PPPOE_DISCOVERY || len > DISC_MAX_PAYLOAD)
+    goto done;
+
+  payload = (const u8 *) (ph + 1);
+  if (len > b->current_length - header_len)
+    {
+      /* Copy only the declared payload; headers are already contiguous. */
+      vec_validate (linear_payload, len - 1);
+      u32 copied = b->current_length - header_len;
+      if (copied)
+        clib_memcpy_fast (linear_payload, payload, copied);
+      vlib_buffer_t *segment = b;
+      while (copied < len)
+        {
+          if (!(segment->flags & VLIB_BUFFER_NEXT_PRESENT))
+            goto done;
+          segment = vlib_get_buffer (vm, segment->next_buffer);
+          u32 n = clib_min (len - copied, segment->current_length);
+          if (n)
+            clib_memcpy_fast (linear_payload + copied,
+                              vlib_buffer_get_current (segment), n);
+          copied += n;
+        }
+      payload = linear_payload;
+    }
+  if (type == ETHERNET_TYPE_PPPOE_DISCOVERY)
     {
       if (ph->code == DISC_PADT)
         c = discovery_find_session (sw_if_index, eth->src_address, sid);
       else if (ph->code == DISC_PADO || ph->code == DISC_PADS)
-        c = discovery_find_token (sw_if_index, (const u8 *) (ph + 1), len);
+        c = discovery_find_token (sw_if_index, payload, len);
     }
   /* Only the selected instance's generation matters. Other instances
    * retain valid queued packets when a sibling restarts. */
@@ -790,7 +830,6 @@ discovery_rx (vlib_main_t *vm, uword event)
           !clib_memcmp (eth->src_address, c->peer, 6))
         {
           c->ppp_rx++;
-          const u8 *payload = (const u8 *) (ph + 1);
           u16 protocol = ((u16) payload[0] << 8) | payload[1];
           u16 limit = protocol == PPPOE_LCP_PROTOCOL && len >= 3 ?
                         pppoe_lcp_packet_limit (&c->lcp, payload[2], 0) :
@@ -871,7 +910,7 @@ discovery_rx (vlib_main_t *vm, uword event)
        (!c->dial && c->state == DISC_OFFER &&
         c->deadline > vlib_time_now (vm))) &&
       ph->code == DISC_PADO && !sid &&
-      discovery_parse_tags (c, (u8 *) (ph + 1), len, 1, &tags, &ac_name,
+      discovery_parse_tags (c, payload, len, 1, &tags, &ac_name,
                             &max_payload, &error_tag) == 1 &&
       discovery_ac_matches (c->wanted_ac_name, c->wanted_ac_mac,
                             c->wanted_ac_mac_set, ac_name, eth->src_address))
@@ -920,7 +959,7 @@ discovery_rx (vlib_main_t *vm, uword event)
   else if (c->state == DISC_WAIT_PADS && ph->code == DISC_PADS &&
            !clib_memcmp (eth->src_address, c->peer, 6))
     {
-      int result = discovery_parse_tags (c, (u8 *) (ph + 1), len, 0, &tags,
+      int result = discovery_parse_tags (c, payload, len, 0, &tags,
                                          &ac_name, &max_payload, &error_tag);
       if (result == 2 && !sid)
         {
@@ -962,6 +1001,7 @@ discovery_rx (vlib_main_t *vm, uword event)
 done:
   vec_free (tags);
   vec_free (ac_name);
+  vec_free (linear_payload);
   vlib_buffer_free (vm, &bi, 1);
   clib_atomic_fetch_sub (&pending_packets, 1);
 }
