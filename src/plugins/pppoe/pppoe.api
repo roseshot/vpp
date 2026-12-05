@@ -115,7 +115,7 @@ define pppoe_add_del_cp_reply
  * and AC names are byte strings with explicit lengths. Neither credential
  * is included in details. echo_interval 0 disables active LCP probing;
  * echo_failures must be 1..255. Defaults in the CLI are 10 and 3.
- * max_payload is 0/1492/1500. Zero restart_time/max_configure/
+ * max_payload is 0 or 1492..2000, bounded by access MTU and buffer size. Zero restart_time/max_configure/
  * max_terminate/max_failure selects 3/10/2/5 respectively.
  */
 dont_trace autoreply define pppoe_client_config

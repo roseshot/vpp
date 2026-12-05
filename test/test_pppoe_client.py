@@ -409,6 +409,10 @@ class TestPPPoEClient(VppTestCase):
         """MRU-sized Echo confirms a 1500-byte transmit path."""
         self.native_discovery(jumbo=True)
 
+    def test_variable_mru_probe(self):
+        """RFC 4638 accepts a supported payload other than 1500."""
+        self.native_discovery(jumbo=True, jumbo_mru=1600)
+
     def test_jumbo_mru_fallback(self):
         """A failed jumbo Echo falls back to a 1492-byte transmit cap."""
         self.native_discovery(jumbo=True, jumbo_fallback=True)
@@ -436,7 +440,7 @@ class TestPPPoEClient(VppTestCase):
                          ncp_term_ack=False, control_mru=False,
                          iid_collision=False, jumbo=False,
                          jumbo_fallback=False, jumbo_reject=False,
-                         chain_padding=False):
+                         chain_padding=False, jumbo_mru=1500):
         self.create_pg_interfaces(range(2))
         wan, lan = self.pg_interfaces
         wan.admin_up()
@@ -448,11 +452,11 @@ class TestPPPoEClient(VppTestCase):
         start = f"pppoe client dial interface {wan.name}"
         config_cmd = f"set pppoe client interface {wan.name} echo-interval 0"
         if jumbo:
-            self.vapi.cli(f"set interface mtu 1508 {wan.name}")
-            wan.set_l3_mtu(1508)
+            self.vapi.cli(f"set interface mtu {jumbo_mru + 8} {wan.name}")
+            wan.set_l3_mtu(jumbo_mru + 8)
             config_cmd = (f"set pppoe client interface {wan.name} "
-                          "max-payload 1500 echo-interval 3600 echo-failures 1")
-        mru = 1500 if jumbo else 1492
+                          f"max-payload {jumbo_mru} echo-interval 3600 echo-failures 1")
+        mru = jumbo_mru if jumbo else 1492
         max_payload_tag = self.tag(0x0120, struct.pack("!H", mru)) if jumbo else b""
         if service_name:
             config_cmd += " service-name " + service_name.decode("ascii")
@@ -690,7 +694,7 @@ class TestPPPoEClient(VppTestCase):
                 probe_pkt = self.send_and_expect(wan, [auth_done], wan, n_rx=1)[0]
                 payload = bytes(probe_pkt[PPPoE].payload)
                 self.assertEqual(payload[:3], b"\xc0\x21\x09")
-                self.assertEqual(struct.unpack("!H", payload[4:6])[0], 1500)
+                self.assertEqual(struct.unpack("!H", payload[4:6])[0], mru)
                 pending = self.vapi.pppoe_client_dump(sw_if_index=wan.sw_if_index)[0]
                 self.assertFalse(pending.ip4_up or pending.ip6_up)
                 if jumbo_fallback:
@@ -813,7 +817,7 @@ class TestPPPoEClient(VppTestCase):
                 )
                 self.assertEqual(
                     interfaces[0].mtu[0],
-                    1492 if jumbo_fallback or jumbo_reject else 1500,
+                    1492 if jumbo_fallback or jumbo_reject else mru,
                 )
             addresses = self.vapi.cli("show interface address")
             self.assertIn(name, addresses)

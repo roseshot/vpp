@@ -7,7 +7,9 @@
 
 #define PPPOE_LCP_PROTOCOL 0xc021
 #define PPPOE_LCP_MRU 1492
-#define PPPOE_LCP_MAX_MRU 1500
+/* A single control buffer bounds the implementation; discovery also
+ * checks the actual buffer capacity and access MTU. */
+#define PPPOE_LCP_MAX_MRU 2000
 
 /* The negotiation subset of RFC 1661: both directions must be acknowledged
  * independently. The enclosing discovery process owns state and timers.

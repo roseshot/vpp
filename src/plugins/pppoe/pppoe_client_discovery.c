@@ -226,7 +226,7 @@ static u16
 discovery_access_payload (discovery_client_t *c)
 {
   vnet_main_t *vnm = vnet_get_main ();
-  if (c->requested_payload != PPPOE_LCP_MAX_MRU ||
+  if (c->requested_payload <= PPPOE_LCP_MRU ||
       !vnet_sw_interface_is_api_valid (vnm, c->sw_if_index))
     return PPPOE_LCP_MRU;
   vnet_hw_interface_t *hw = vnet_get_sup_hw_interface (vnm, c->sw_if_index);
@@ -234,13 +234,17 @@ discovery_access_payload (discovery_client_t *c)
                                           ETHERNET_TYPE_PPPOE_DISCOVERY);
   u32 l2 = vec_len (rewrite);
   vec_free (rewrite);
-  if (l2 >= sizeof (ethernet_header_t) &&
-      vnet_hw_interface_get_mtu (vnm, hw->hw_if_index) >=
-        PPPOE_LCP_MAX_MRU + 8 + l2 - sizeof (ethernet_header_t) &&
-      vnet_sw_interface_get_mtu (vnm, c->sw_if_index, VNET_MTU_L3) >=
-        PPPOE_LCP_MAX_MRU + 8)
-    return PPPOE_LCP_MAX_MRU;
-  return PPPOE_LCP_MRU;
+  if (l2 < sizeof (ethernet_header_t))
+    return PPPOE_LCP_MRU;
+  u32 overhead = 8 + l2 - sizeof (ethernet_header_t);
+  u32 hw_mtu = vnet_hw_interface_get_mtu (vnm, hw->hw_if_index);
+  u32 sw_mtu = vnet_sw_interface_get_mtu (vnm, c->sw_if_index, VNET_MTU_L3);
+  u32 buffer_size = vlib_buffer_get_default_data_size (vlib_get_main ());
+  if (hw_mtu <= overhead || sw_mtu <= 8 || buffer_size <= l2 + 8)
+    return PPPOE_LCP_MRU;
+  u32 payload = clib_min (hw_mtu - overhead, sw_mtu - 8);
+  payload = clib_min (payload, buffer_size - l2 - 8);
+  return clib_max (PPPOE_LCP_MRU, clib_min (payload, c->requested_payload));
 }
 
 static void
@@ -640,16 +644,19 @@ discovery_parse_tags (discovery_client_t *c, const u8 *data, u16 len,
           have_relay = 1;
           break;
         case TAG_MAX_PAYLOAD:
-          if (have_max || n != 2)
-            return 0;
-          have_max = 1;
-          if (c->advertised_payload > PPPOE_LCP_MRU &&
-              (!require_ac ? c->offered_payload : c->advertised_payload) ==
-                PPPOE_LCP_MAX_MRU &&
-              data[0] == (PPPOE_LCP_MAX_MRU >> 8) &&
-              data[1] == (PPPOE_LCP_MAX_MRU & 0xff))
-            *max_payload = PPPOE_LCP_MAX_MRU;
-          break;
+          {
+            if (have_max || n != 2)
+              return 0;
+            have_max = 1;
+            /* Accept an exact RFC 4638 echo; smaller MRUs are negotiated
+             * by LCP, not by rewriting the Discovery tag. */
+            u16 requested = require_ac ? c->advertised_payload :
+                                         c->offered_payload;
+            if (requested > PPPOE_LCP_MRU &&
+                (((u16) data[0] << 8) | data[1]) == requested)
+              *max_payload = requested;
+            break;
+          }
         case 0x0201: /* Service-Name-Error */
         case 0x0202: /* AC-System-Error */
         case 0x0203: /* Generic-Error */
@@ -1183,8 +1190,8 @@ pppoe_client_configure (vlib_main_t *vm, u32 sw_if_index,
                                    "invalid PPP negotiation limits");
 
   if (vec_len (cfg->service_name) > DISC_MAX_SERVICE ||
-      (cfg->max_payload && cfg->max_payload != PPPOE_LCP_MRU &&
-       cfg->max_payload != PPPOE_LCP_MAX_MRU))
+      (cfg->max_payload && (cfg->max_payload < PPPOE_LCP_MRU ||
+                            cfg->max_payload > PPPOE_LCP_MAX_MRU)))
     return clib_error_return_code (0, VNET_API_ERROR_INVALID_VALUE, 0,
                                    "invalid service name or max payload");
 
