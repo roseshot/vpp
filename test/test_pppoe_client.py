@@ -233,6 +233,55 @@ class TestPPPoEClient(VppTestCase):
                 sub.admin_down()
                 sub.remove_vpp_config()
 
+    def test_same_access_instances(self):
+        """Two native dials on one access have isolated Host-Uniq and SID."""
+        self.create_pg_interfaces(range(1))
+        wan = self.pg0
+        wan.admin_up()
+        dial = f"pppoe client dial interface {wan.name}"
+        show = f"show pppoe client interface {wan.name}"
+        try:
+            self.pg_enable_capture(self.pg_interfaces)
+            self.vapi.cli(dial)
+            token0 = self.find_tag(wan.get_capture(1, timeout=2)[0], 0x0103)
+            self.pg_enable_capture(self.pg_interfaces)
+            self.vapi.cli(dial + " instance 1")
+            token1 = self.find_tag(wan.get_capture(1, timeout=2)[0], 0x0103)
+            self.assertNotEqual(token0, token1)
+
+            def discovery(code, token, sid=0):
+                tags = self.tag(0x0101) + self.tag(0x0103, token)
+                if code == 7:
+                    tags += self.tag(0x0102, b"shared-ac")
+                return (Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8863)
+                        / PPPoED(code=code, sessionid=sid) / Raw(tags))
+
+            for token, sid in ((token0, 77), (token1, 78)):
+                padr = self.send_and_expect(wan, [discovery(7, token)], wan)[0]
+                self.assertEqual(padr[PPPoED].code, 0x19)
+                self.assertEqual(self.find_tag(padr, 0x0103), token)
+                req = self.send_and_expect(
+                    wan, [discovery(0x65, token, sid)], wan
+                )[0]
+                self.assertEqual(req[PPPoE].sessionid, sid)
+            self.assertIn("session-id 77", self.vapi.cli(show + " instance 0"))
+            self.assertIn("session-id 78", self.vapi.cli(show + " instance 1"))
+            self.assertEqual(len(self.vapi.pppoe_client_dump(
+                sw_if_index=wan.sw_if_index)), 1)
+            padt = (Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8863)
+                    / PPPoED(code=0xA7, sessionid=77))
+            padi = self.send_and_expect(wan, [padt], wan)[0]
+            self.assertEqual(padi[PPPoED].code, 0x09)
+            self.assertIn("session-id 0", self.vapi.cli(show + " instance 0"))
+            self.assertIn("session-id 78", self.vapi.cli(show + " instance 1"))
+        finally:
+            wan.admin_down()
+            for instance in (0, 1):
+                if "session-id" in self.vapi.cli(show + f" instance {instance}"):
+                    self.vapi.cli(
+                        f"pppoe client disconnect interface {wan.name} instance {instance}"
+                    )
+
     def test_concurrent_vlan_clients(self):
         """Concurrent discovery on one physical port isolates VLAN clients."""
         self.create_pg_interfaces(range(1))

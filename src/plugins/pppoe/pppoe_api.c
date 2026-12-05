@@ -180,7 +180,7 @@ vl_api_pppoe_client_config_t_handler (vl_api_pppoe_client_config_t *mp)
     rv = VNET_API_ERROR_INVALID_SW_IF_INDEX;
   else if (!mp->is_add)
     rv = vnet_get_api_error_and_free (pppoe_client_configure (
-      vlib_get_main (), mp->sw_if_index, 0, 1));
+      vlib_get_main (), mp->sw_if_index, 0, 0, 1));
   else
     {
       if (mp->service_name_len > sizeof (mp->service_name))
@@ -197,7 +197,7 @@ vl_api_pppoe_client_config_t_handler (vl_api_pppoe_client_config_t *mp)
           if (mp->password_len)
             vec_add (cfg.password, mp->password, mp->password_len);
           rv = vnet_get_api_error_and_free (pppoe_client_configure (
-            vlib_get_main (), mp->sw_if_index, &cfg, 0));
+            vlib_get_main (), mp->sw_if_index, 0, &cfg, 0));
         }
     }
   client_api_wipe (cfg.password, vec_len (cfg.password));
@@ -217,7 +217,7 @@ vl_api_pppoe_client_discover_t_handler (vl_api_pppoe_client_discover_t *mp)
   int rv = VNET_API_ERROR_INVALID_SW_IF_INDEX;
   if (vnet_sw_interface_is_api_valid (vnet_get_main (), mp->sw_if_index))
     rv = vnet_get_api_error_and_free (pppoe_client_discover (
-      vlib_get_main (), mp->sw_if_index, mp->stop));
+      vlib_get_main (), mp->sw_if_index, 0, mp->stop));
   REPLY_MACRO_END (VL_API_PPPOE_CLIENT_DISCOVER_REPLY);
 }
 
@@ -234,7 +234,7 @@ vl_api_pppoe_client_dial_t_handler (vl_api_pppoe_client_dial_t *mp)
                                  mp->ac_name_len, mp->ac_name);
       if (!rv)
         rv = vnet_get_api_error_and_free (pppoe_client_dial (
-          vlib_get_main (), mp->sw_if_index,
+          vlib_get_main (), mp->sw_if_index, 0,
           ac.name || ac.mac_set ? &ac : 0));
     }
   vec_free (ac.name);
@@ -249,7 +249,7 @@ vl_api_pppoe_client_disconnect_t_handler (vl_api_pppoe_client_disconnect_t *mp)
   int rv = VNET_API_ERROR_INVALID_SW_IF_INDEX;
   if (vnet_sw_interface_is_api_valid (vnet_get_main (), mp->sw_if_index))
     rv = vnet_get_api_error_and_free (pppoe_client_disconnect (
-      vlib_get_main (), mp->sw_if_index));
+      vlib_get_main (), mp->sw_if_index, 0));
   REPLY_MACRO_END (VL_API_PPPOE_CLIENT_DISCONNECT_REPLY);
 }
 
@@ -342,12 +342,12 @@ vl_api_pppoe_client_dump_t_handler (vl_api_pppoe_client_dump_t *mp)
     .context = mp->context,
   };
   if (ctx.reg)
-    pppoe_client_walk (vlib_get_main (), mp->sw_if_index,
+    pppoe_client_walk (vlib_get_main (), mp->sw_if_index, 0,
                        client_api_details, &ctx);
 }
 
 static void
-client_api_offer_details (u32 sw_if_index, const u8 *mac, const u8 *name,
+client_api_offer_details (u32 sw_if_index, u32 instance, const u8 *mac, const u8 *name,
                           u8 expired, void *arg)
 {
   client_api_walk_ctx_t *ctx = arg;
@@ -374,7 +374,7 @@ vl_api_pppoe_client_offer_dump_t_handler (vl_api_pppoe_client_offer_dump_t *mp)
     .context = mp->context,
   };
   if (ctx.reg)
-    pppoe_client_offer_walk (vlib_get_main (), mp->sw_if_index,
+    pppoe_client_offer_walk (vlib_get_main (), mp->sw_if_index, 0,
                              client_api_offer_details, &ctx);
 }
 
@@ -415,6 +415,8 @@ void
 pppoe_client_api_event (const pppoe_client_status_t *s)
 {
   ASSERT (vlib_get_thread_index () == 0);
+  if (s->instance)
+    return;
   uword client_index, filter;
   u64 sequence = ++client_event_sequence;
   hash_foreach (client_index, filter, client_event_subscriptions,

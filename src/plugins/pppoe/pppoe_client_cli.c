@@ -52,6 +52,7 @@ client_config_command (vlib_main_t *vm, cli_ctx_t *ctx)
     error = clib_error_return (0, "del does not accept configuration options");
   else
     error = pppoe_client_configure (vm, cli_index (ctx, "interface"),
+                                    cli_u64 (ctx, "instance", 0),
                                     &cfg, del);
 
   /* The parser owns this vector. Erase our access to the secret before it
@@ -70,6 +71,7 @@ static clib_error_t *
 client_discover_command (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   return pppoe_client_discover (vm, cli_index (ctx, "interface"),
+                                    cli_u64 (ctx, "instance", 0),
                                 cli_flag (ctx, "stop"));
 }
 
@@ -78,19 +80,22 @@ client_dial_command (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   pppoe_client_ac_t ac = client_cli_ac (ctx);
   return pppoe_client_dial (vm, cli_index (ctx, "interface"),
+                                    cli_u64 (ctx, "instance", 0),
                            ac.name || ac.mac_set ? &ac : 0);
 }
 
 static clib_error_t *
 client_disconnect_command (vlib_main_t *vm, cli_ctx_t *ctx)
 {
-  return pppoe_client_disconnect (vm, cli_index (ctx, "interface"));
+  return pppoe_client_disconnect (vm, cli_index (ctx, "interface"),
+                                  cli_u64 (ctx, "instance", 0));
 }
 
 static clib_error_t *
 client_show_command (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   pppoe_client_show (vm, cli_index (ctx, "interface"),
+                     cli_u64 (ctx, "instance", ~0U),
                      cli_flag (ctx, "verbose"));
   return 0;
 }
@@ -98,14 +103,16 @@ client_show_command (vlib_main_t *vm, cli_ctx_t *ctx)
 static clib_error_t *
 client_show_discovery_command (vlib_main_t *vm, cli_ctx_t *ctx)
 {
-  pppoe_client_show_discovery (vm, cli_index (ctx, "interface"));
+  pppoe_client_show_discovery (vm, cli_index (ctx, "interface"),
+                                 cli_u64 (ctx, "instance", ~0U));
   return 0;
 }
 
 static clib_error_t *
 client_show_statistics_command (vlib_main_t *vm, cli_ctx_t *ctx)
 {
-  pppoe_client_show_statistics (vm, cli_index (ctx, "interface"));
+  pppoe_client_show_statistics (vm, cli_index (ctx, "interface"),
+                                 cli_u64 (ctx, "instance", ~0U));
   return 0;
 }
 
@@ -114,6 +121,7 @@ VLIB_CLI_COMMAND (pppoe_client_config_command, static) = {
   .short_help = "Configure or delete a PPPoE client",
   .args = CLI_ARGS (
     CLI_KEYWORD ("interface", cli_type_sw_interface),
+                    CLI_OPT_KEYWORD ("instance", cli_type_u32, .max = 0xfffffffe),
     CLI_FLAG ("del"),
     CLI_OPT_KEYWORD ("username", cli_type_string, .requires = "password"),
     CLI_OPT_KEYWORD ("password", cli_type_string, .requires = "username"),
@@ -137,6 +145,7 @@ VLIB_CLI_COMMAND (pppoe_client_discover_command, static) = {
   .path = "pppoe client discover",
   .short_help = "Probe for a PPPoE access concentrator without dialing",
   .args = CLI_ARGS (CLI_KEYWORD ("interface", cli_type_sw_interface),
+                    CLI_OPT_KEYWORD ("instance", cli_type_u32, .max = 0xfffffffe),
                     CLI_FLAG ("stop")),
   .handler = client_discover_command,
 };
@@ -145,6 +154,7 @@ VLIB_CLI_COMMAND (pppoe_client_dial_command, static) = {
   .path = "pppoe client dial",
   .short_help = "Dial a PPPoE client, optionally overriding AC selection",
   .args = CLI_ARGS (CLI_KEYWORD ("interface", cli_type_sw_interface),
+                    CLI_OPT_KEYWORD ("instance", cli_type_u32, .max = 0xfffffffe),
                     CLI_OPT_KEYWORD ("ac-name", cli_type_string),
                     CLI_OPT_KEYWORD ("ac-mac", cli_type_mac_address)),
   .handler = client_dial_command,
@@ -153,7 +163,8 @@ VLIB_CLI_COMMAND (pppoe_client_dial_command, static) = {
 VLIB_CLI_COMMAND (pppoe_client_disconnect_command, static) = {
   .path = "pppoe client disconnect",
   .short_help = "Disconnect PPPoE while retaining configuration",
-  .args = CLI_ARGS (CLI_KEYWORD ("interface", cli_type_sw_interface)),
+  .args = CLI_ARGS (CLI_KEYWORD ("interface", cli_type_sw_interface),
+                    CLI_OPT_KEYWORD ("instance", cli_type_u32, .max = 0xfffffffe)),
   .handler = client_disconnect_command,
 };
 
@@ -161,6 +172,7 @@ VLIB_CLI_COMMAND (show_pppoe_client_command, static) = {
   .path = "show pppoe client",
   .short_help = "Show PPPoE client configuration and connection state",
   .args = CLI_ARGS (CLI_OPT_KEYWORD ("interface", cli_type_sw_interface),
+                    CLI_OPT_KEYWORD ("instance", cli_type_u32, .max = 0xfffffffe),
                     CLI_FLAG ("verbose")),
   .handler = client_show_command,
 };
@@ -168,13 +180,15 @@ VLIB_CLI_COMMAND (show_pppoe_client_command, static) = {
 VLIB_CLI_COMMAND (show_pppoe_client_discovery, static) = {
   .path = "show pppoe client discovery",
   .short_help = "Show discovered PPPoE access concentrators",
-  .args = CLI_ARGS (CLI_OPT_KEYWORD ("interface", cli_type_sw_interface)),
+  .args = CLI_ARGS (CLI_OPT_KEYWORD ("interface", cli_type_sw_interface),
+                    CLI_OPT_KEYWORD ("instance", cli_type_u32, .max = 0xfffffffe)),
   .handler = client_show_discovery_command,
 };
 
 VLIB_CLI_COMMAND (show_pppoe_client_statistics, static) = {
   .path = "show pppoe client statistics",
   .short_help = "Show control packet counters for active probes and dials",
-  .args = CLI_ARGS (CLI_OPT_KEYWORD ("interface", cli_type_sw_interface)),
+  .args = CLI_ARGS (CLI_OPT_KEYWORD ("interface", cli_type_sw_interface),
+                    CLI_OPT_KEYWORD ("instance", cli_type_u32, .max = 0xfffffffe)),
   .handler = client_show_statistics_command,
 };

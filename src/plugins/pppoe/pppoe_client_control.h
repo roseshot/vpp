@@ -32,17 +32,17 @@ typedef struct
  * Dial selectors override the configured selector for this connection only.
  * CLI and future binary API handlers should call these entry points.
  */
-clib_error_t *pppoe_client_configure (vlib_main_t *vm, u32 sw_if_index,
+clib_error_t *pppoe_client_configure (vlib_main_t *vm, u32 sw_if_index, u32 instance,
                                       const pppoe_client_config_t *cfg,
                                       u8 is_del);
-clib_error_t *pppoe_client_discover (vlib_main_t *vm, u32 sw_if_index,
+clib_error_t *pppoe_client_discover (vlib_main_t *vm, u32 sw_if_index, u32 instance,
                                      u8 stop);
-clib_error_t *pppoe_client_dial (vlib_main_t *vm, u32 sw_if_index,
+clib_error_t *pppoe_client_dial (vlib_main_t *vm, u32 sw_if_index, u32 instance,
                                  const pppoe_client_ac_t *ac);
-clib_error_t *pppoe_client_disconnect (vlib_main_t *vm, u32 sw_if_index);
-void pppoe_client_show (vlib_main_t *vm, u32 sw_if_index, u8 verbose);
-void pppoe_client_show_discovery (vlib_main_t *vm, u32 sw_if_index);
-void pppoe_client_show_statistics (vlib_main_t *vm, u32 sw_if_index);
+clib_error_t *pppoe_client_disconnect (vlib_main_t *vm, u32 sw_if_index, u32 instance);
+void pppoe_client_show (vlib_main_t *vm, u32 sw_if_index, u32 instance, u8 verbose);
+void pppoe_client_show_discovery (vlib_main_t *vm, u32 sw_if_index, u32 instance);
+void pppoe_client_show_statistics (vlib_main_t *vm, u32 sw_if_index, u32 instance);
 
 /* Read-only snapshot valid only for the duration of the synchronous callback.
  * No credentials are exposed. The enum is an explicit external mapping.
@@ -77,7 +77,7 @@ typedef enum
 
 typedef struct
 {
-  u32 sw_if_index, network_sw_if_index;
+  u32 sw_if_index, instance, network_sw_if_index;
   pppoe_client_status_state_t state;
   u8 configured, runtime, dial, authentication_configured, default_route;
   u32 echo_interval, echo_failures;
@@ -101,11 +101,11 @@ void pppoe_client_api_event (const pppoe_client_status_t *status);
 
 typedef void (*pppoe_client_status_cb_t) (const pppoe_client_status_t *status,
                                          void *ctx);
-void pppoe_client_walk (vlib_main_t *vm, u32 sw_if_index,
+void pppoe_client_walk (vlib_main_t *vm, u32 sw_if_index, u32 instance,
                         pppoe_client_status_cb_t cb, void *ctx);
 
-typedef void (*pppoe_client_offer_cb_t) (u32 sw_if_index,
+typedef void (*pppoe_client_offer_cb_t) (u32 sw_if_index, u32 instance,
                                         const u8 *mac, const u8 *name,
                                         u8 expired, void *ctx);
-void pppoe_client_offer_walk (vlib_main_t *vm, u32 sw_if_index,
+void pppoe_client_offer_walk (vlib_main_t *vm, u32 sw_if_index, u32 instance,
                               pppoe_client_offer_cb_t cb, void *ctx);
