@@ -468,7 +468,11 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
         lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_RTA);
       else if (code == LCP_CODE_REJ && plen > 4 &&
                data[4] >= LCP_CONF_REQ && data[4] <= LCP_CODE_REJ)
-        lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_TO_EXPIRED);
+        lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_RXJ_BAD);
+      else if (code > LCP_DISCARD_REQ || code == 0)
+        lcp_send_packet (send, ctx, LCP_CODE_REJ, ++lcp->code_reject_id,
+                         data, clib_min (plen, pppoe_lcp_packet_limit (
+                           lcp, LCP_CODE_REJ, 1) - 4));
       return;
     }
   const u8 *options = data + 4;
@@ -532,8 +536,7 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
           if (options[0] == LCP_ECHO_REQ)
             lcp->echo_pending = lcp->echo_missed = 0;
         }
-      if (lcp->state == PPPOE_LCP_ACK_RCVD)
-        lcp->state = PPPOE_LCP_REQ_SENT;
+      lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_RXJ_GOOD);
       break;
     case LCP_ECHO_REQ:
       if (lcp->state == PPPOE_LCP_OPENED && n >= 4 &&

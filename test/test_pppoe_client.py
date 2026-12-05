@@ -233,6 +233,52 @@ class TestPPPoEClient(VppTestCase):
                 sub.admin_down()
                 sub.remove_vpp_config()
 
+    def test_concurrent_vlan_clients(self):
+        """Concurrent discovery on one physical port isolates VLAN clients."""
+        self.create_pg_interfaces(range(1))
+        wan = self.pg0
+        wan.admin_up()
+        subs = [VppDot1QSubint(self, wan, vlan) for vlan in (101, 102)]
+        try:
+            for sub in subs:
+                sub.admin_up()
+            self.pg_enable_capture(self.pg_interfaces)
+            for sub in subs:
+                self.vapi.pppoe_client_discover(sw_if_index=sub.sw_if_index)
+            packets = wan.get_capture(2, timeout=2)
+            tokens = {}
+            for packet in packets:
+                vlan = packet[1].vlan
+                self.assertIn(vlan, (101, 102))
+                subs[vlan - 101].remove_dot1_layer(packet)
+                self.assertEqual(packet[PPPoED].code, 0x09)
+                tokens[vlan] = self.find_tag(packet, 0x0103)
+            self.assertEqual(set(tokens), {101, 102})
+            self.assertNotEqual(tokens[101], tokens[102])
+            for vlan, sub in zip((101, 102), subs):
+                offer = (
+                    Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8863)
+                    / PPPoED(code=0x07, sessionid=0)
+                    / Raw(self.tag(0x0101) + self.tag(0x0103, tokens[vlan])
+                          + self.tag(0x0102, b"shared-ac"))
+                )
+                self.send_and_assert_no_replies(
+                    wan, [sub.add_dot1_layer(offer)], timeout=0.2
+                )
+                self.assertEqual(len(self.vapi.pppoe_client_offer_dump(
+                    sw_if_index=sub.sw_if_index)), 1)
+            self.vapi.pppoe_client_discover(sw_if_index=subs[0].sw_if_index,
+                                          stop=True)
+            self.assertEqual(len(self.vapi.pppoe_client_offer_dump(
+                sw_if_index=subs[1].sw_if_index)), 1)
+        finally:
+            for sub in subs:
+                if self.vapi.pppoe_client_dump(sw_if_index=sub.sw_if_index):
+                    self.vapi.pppoe_client_discover(sw_if_index=sub.sw_if_index,
+                                                  stop=True)
+                sub.admin_down()
+                sub.remove_vpp_config()
+
     def test_multiple_ac_offers(self):
         """A probe records multiple ACs and dial reuses a matching non-first offer."""
         self.create_pg_interfaces(range(1))

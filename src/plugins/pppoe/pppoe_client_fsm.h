@@ -33,6 +33,10 @@ typedef enum
   PPPOE_FSM_CLOSE,
   PPPOE_FSM_RTR,
   PPPOE_FSM_RTA,
+  PPPOE_FSM_RUC,
+  PPPOE_FSM_RXJ_GOOD,
+  PPPOE_FSM_RXJ_BAD,
+  PPPOE_FSM_RXR,
 } pppoe_fsm_event_t;
 
 #define PPPOE_FSM_MAX_CONFIGURE 10
@@ -67,6 +71,8 @@ typedef enum
   PPPOE_FSM_ACT_TLU = 1 << 7,
   PPPOE_FSM_ACT_TLD = 1 << 8,
   PPPOE_FSM_ACT_TLF = 1 << 9,
+  PPPOE_FSM_ACT_SCJ = 1 << 10,
+  PPPOE_FSM_ACT_SER = 1 << 11,
 } pppoe_fsm_action_t;
 
 typedef struct
@@ -137,17 +143,44 @@ pppoe_fsm_transition (pppoe_fsm_state_t state, pppoe_fsm_event_t event)
     [PPPOE_FSM_RTA] = {
       T (REQ_SENT, A (NONE)), T (REQ_SENT, A (NONE)),
       T (ACK_SENT, A (NONE)), T (REQ_SENT, A (TLD) | A (SCR)) },
+    [PPPOE_FSM_RUC] = {
+      T (REQ_SENT, A (SCJ)), T (ACK_RCVD, A (SCJ)),
+      T (ACK_SENT, A (SCJ)), T (OPENED, A (SCJ)) },
+    [PPPOE_FSM_RXJ_GOOD] = {
+      T (REQ_SENT, A (NONE)), T (REQ_SENT, A (NONE)),
+      T (ACK_SENT, A (NONE)), T (OPENED, A (NONE)) },
+    [PPPOE_FSM_RXJ_BAD] = {
+      T (STOPPED, A (TLF)), T (STOPPED, A (TLF)),
+      T (STOPPED, A (TLF)), T (STOPPING, A (TLD) | A (IRC) | A (STR)) },
+    [PPPOE_FSM_RXR] = {
+      T (REQ_SENT, A (NONE)), T (ACK_RCVD, A (NONE)),
+      T (ACK_SENT, A (NONE)), T (OPENED, A (SER)) },
   };
   if (state >= PPPOE_FSM_REQ_SENT && state <= PPPOE_FSM_OPENED)
     return active[event][state - PPPOE_FSM_REQ_SENT];
   if (pppoe_fsm_terminating (state))
     {
-      if (event == PPPOE_FSM_TO_EXPIRED || event == PPPOE_FSM_RTA)
+      if (event == PPPOE_FSM_TO_EXPIRED || event == PPPOE_FSM_RTA ||
+          event == PPPOE_FSM_RXJ_BAD)
         return (pppoe_fsm_transition_t) {
           state == PPPOE_FSM_CLOSING ? PPPOE_FSM_CLOSED : PPPOE_FSM_STOPPED,
           A (TLF) };
       if (event == PPPOE_FSM_RTR)
         return (pppoe_fsm_transition_t) { state, A (STA) };
+      if (event == PPPOE_FSM_RUC)
+        return (pppoe_fsm_transition_t) { state, A (SCJ) };
+    }
+  if (state == PPPOE_FSM_STOPPED || state == PPPOE_FSM_CLOSED)
+    {
+      if (state == PPPOE_FSM_STOPPED && event == PPPOE_FSM_RCR_GOOD)
+        return (pppoe_fsm_transition_t) T (ACK_SENT, A (IRC) | A (SCR) | A (SCA));
+      if (state == PPPOE_FSM_STOPPED && event == PPPOE_FSM_RCR_BAD)
+        return (pppoe_fsm_transition_t) T (REQ_SENT, A (IRC) | A (SCR) | A (SCN));
+      if (event == PPPOE_FSM_RTR || event == PPPOE_FSM_RCA ||
+          event == PPPOE_FSM_RCN)
+        return (pppoe_fsm_transition_t) { state, A (STA) };
+      if (event == PPPOE_FSM_RUC)
+        return (pppoe_fsm_transition_t) { state, A (SCJ) };
     }
   if (event == PPPOE_FSM_CLOSE && state == PPPOE_FSM_FAILED)
     return (pppoe_fsm_transition_t) T (CLOSING, A (IRC) | A (STR));
