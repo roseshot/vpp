@@ -414,6 +414,8 @@ static void
 discovery_protocol_reject (discovery_client_t *c, const u8 *payload,
                            u16 len)
 {
+  if (c->lcp.rejected_codes & (1U << 8))
+    return;
   u8 *packet = 0;
   u16 n = clib_min (len, c->lcp.peer_mru - 4);
   u16 total = n + 4;
@@ -603,8 +605,9 @@ discovery_parse_tags (discovery_client_t *c, const u8 *data, u16 len,
           break;
         case TAG_SERVICE:
           service_count++;
-          if (n == vec_len (c->service_name) &&
-              (!n || !clib_memcmp (data, c->service_name, n)))
+          if ((!require_ac && !vec_len (c->service_name)) ||
+              (n == vec_len (c->service_name) &&
+               (!n || !clib_memcmp (data, c->service_name, n))))
             have_service = 1;
           break;
         case TAG_AC_NAME:
@@ -727,11 +730,16 @@ discovery_rx (vlib_main_t *vm, uword event)
               switch (c->lcp.rejected_protocol)
                 {
                 case PPPOE_LCP_PROTOCOL:
-                  c->lcp.state = PPPOE_LCP_FAILED;
+                  /* The peer cannot receive any more LCP packets. PADT
+                   * ends the session without another LCP transmission. */
+                  c->lcp.state = PPPOE_FSM_STOPPED;
+                  c->last_reason = PPPOE_REASON_LCP_FAILURE;
                   break;
+                case PPP_PROTOCOL_ip4:
                 case PPPOE_IPCP_PROTOCOL:
                   c->ipcp.state = PPPOE_NCP_FAILED;
                   break;
+                case PPP_PROTOCOL_ip6:
                 case PPPOE_IPV6CP_PROTOCOL:
                   c->ipv6cp.state = PPPOE_NCP_FAILED;
                   break;

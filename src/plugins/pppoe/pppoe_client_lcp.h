@@ -31,6 +31,8 @@ typedef struct
   u8 terminate_id;
   u8 terminate_sent;
   u8 attempts;
+  u16 configure_changes;
+  u16 rejected_codes;
   u8 request_sent;
   u8 auth_supported;
   u8 request_mru;

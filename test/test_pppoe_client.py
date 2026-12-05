@@ -376,13 +376,35 @@ class TestPPPoEClient(VppTestCase):
         """Accept only the requested Service-Name through PADO and PADS."""
         self.native_discovery(service_name=b"test-service")
 
+    def test_wildcard_service(self):
+        """A wildcard PADR accepts a named service in PADS."""
+        self.native_discovery(wildcard_service=True)
+
+    def test_protocol_reject_ipv4(self):
+        """Protocol-Reject withdraws IPv4 but preserves IPv6."""
+        self.native_discovery(rejected_protocol=0x0021)
+
+    def test_protocol_reject_ipv6(self):
+        """Protocol-Reject withdraws IPv6 but preserves IPv4."""
+        self.native_discovery(rejected_protocol=0x0057)
+
+    def test_protocol_reject_lcp(self):
+        """A rejected LCP must be torn down with PADT, not LCP."""
+        self.native_discovery(rejected_protocol=0xC021)
+
+    def test_ncp_terminate_ack(self):
+        """Unsolicited Terminate-Ack resynchronizes one NCP."""
+        self.native_discovery(ncp_term_ack=True)
+
     def test_persistent_redial(self):
         """Retain interface and static route across replacement session ID."""
         self.native_discovery(redial=True)
 
     def native_discovery(self, auth=0, probe=False, termination="padt",
                          lcp_options="default", ncp_lifecycle=False,
-                         service_name=b"", redial=False):
+                         service_name=b"", redial=False,
+                         wildcard_service=False, rejected_protocol=0,
+                         ncp_term_ack=False):
         self.create_pg_interfaces(range(2))
         wan, lan = self.pg_interfaces
         wan.admin_up()
@@ -452,7 +474,9 @@ class TestPPPoEClient(VppTestCase):
             pads = (
                 Ether(src=wan.remote_mac, dst=wan.local_mac, type=0x8863)
                 / PPPoED(code=0x65, sessionid=77)
-                / Raw(service + host + self.tag(0x0110, relay))
+                / Raw((self.tag(0x0101, b"accepted-service")
+                       if wildcard_service else service)
+                      + host + self.tag(0x0110, relay))
             )
             if service_name:
                 for invalid in (self.tag(0x0101, b"wrong"), service + service):
@@ -762,6 +786,48 @@ class TestPPPoEClient(VppTestCase):
             encap = self.send_and_expect(lan, [outbound], wan)[0]
             self.assertEqual(encap[PPPoE].sessionid, 77)
             self.assertEqual(encap[IP].dst, "192.0.2.1")
+            if rejected_protocol:
+                packet = control(8, 118, struct.pack("!H", rejected_protocol))
+                if rejected_protocol == 0xC021:
+                    end = self.send_and_expect(wan, [packet], wan, n_rx=1)[0]
+                    self.assertTrue(end.haslayer(PPPoED))
+                    self.assertEqual(end[PPPoED].code, 0xA7)
+                    self.assertEqual(end[PPPoED].sessionid, 77)
+                    return
+                self.send_and_assert_no_replies(wan, [packet], timeout=0.2)
+                after = self.vapi.pppoe_client_dump(
+                    sw_if_index=wan.sw_if_index)[0]
+                self.assertEqual(bool(after.ip4_up), rejected_protocol != 0x0021)
+                self.assertEqual(bool(after.ip6_up), rejected_protocol != 0x0057)
+                self.assertEqual(after.session_id, 77)
+                self.assertEqual(after.network_sw_if_index, row.network_sw_if_index)
+                if rejected_protocol == 0x0021:
+                    self.send_and_assert_no_replies(wan, [inbound], timeout=0.2)
+                else:
+                    self.send_and_expect(wan, [inbound], lan)
+
+            if ncp_term_ack:
+                req = self.send_and_expect(
+                    wan, [ncp_packet(0x8021, 6, 118)], wan, n_rx=1
+                )[0]
+                payload = bytes(req[PPPoE].payload)
+                self.assertEqual(payload[:3], b"\x80\x21\x01")
+                after = self.vapi.pppoe_client_dump(
+                    sw_if_index=wan.sw_if_index)[0]
+                self.assertFalse(after.ip4_up)
+                self.assertTrue(after.ip6_up)
+                self.assertEqual(after.session_id, 77)
+                self.send_and_expect(wan, [ncp_packet(0x8021, 1, 119, peer4)], wan)
+                self.pg_send(wan, [ncp_packet(0x8021, 2, payload[3], payload[6:])])
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    after = self.vapi.pppoe_client_dump(
+                        sw_if_index=wan.sw_if_index)[0]
+                    if after.ip4_up:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(after.ip4_up and after.ip6_up)
+
             if ncp_lifecycle:
                 # Renegotiate IPv4 while IPv6 remains published.
                 replies = self.send_and_expect(

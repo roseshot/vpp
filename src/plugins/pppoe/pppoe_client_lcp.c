@@ -237,7 +237,7 @@ pppoe_lcp_tick (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
     return;
   if (lcp->state == PPPOE_LCP_OPENED)
     {
-      if (!lcp->echo_interval)
+      if (!lcp->echo_interval || (lcp->rejected_codes & (1U << LCP_ECHO_REQ)))
         return;
       if (!lcp->echo_deadline)
         {
@@ -438,6 +438,14 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
           id != lcp->id ||
           !lcp_adjust_options (lcp, options, n, code == LCP_CONF_REJ))
         return;
+      /* RFC 1661: a valid negative reply initializes the restart
+       * counter. Bound option churn separately to avoid endless loops. */
+      if (++lcp->configure_changes > 4U * lcp->limits.max_configure)
+        {
+          lcp->state = PPPOE_LCP_FAILED;
+          break;
+        }
+      lcp->attempts = 0;
       lcp->request_sent = 0;
       lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_RCN);
       lcp->id++;
@@ -453,11 +461,26 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
         }
       break;
     case LCP_CODE_REJ:
-      if (n && options[0] >= LCP_CONF_REQ && options[0] <= LCP_CODE_REJ)
-        lcp->state = PPPOE_LCP_FAILED;
+      if (!n)
+        break;
+      if (options[0] >= LCP_CONF_REQ && options[0] <= LCP_CODE_REJ)
+        {
+          /* Do not send further essential codes to an incompatible peer. */
+          lcp->state = PPPOE_FSM_STOPPED;
+          break;
+        }
+      if (options[0] >= LCP_PROTO_REJ && options[0] <= LCP_DISCARD_REQ)
+        {
+          lcp->rejected_codes |= 1U << options[0];
+          if (options[0] == LCP_ECHO_REQ)
+            lcp->echo_pending = lcp->echo_missed = 0;
+        }
+      if (lcp->state == PPPOE_LCP_ACK_RCVD)
+        lcp->state = PPPOE_LCP_REQ_SENT;
       break;
     case LCP_ECHO_REQ:
-      if (lcp->state == PPPOE_LCP_OPENED && n >= 4)
+      if (lcp->state == PPPOE_LCP_OPENED && n >= 4 &&
+          !(lcp->rejected_codes & (1U << LCP_ECHO_REPLY)))
         {
           u8 *reply = 0;
           vec_add (reply, options, n);

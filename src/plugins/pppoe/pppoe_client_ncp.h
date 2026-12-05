@@ -35,6 +35,7 @@ typedef struct
   u8 id;
   u8 code_reject_id;
   u8 attempts;
+  u16 configure_changes;
   u8 request_sent;
   u8 dns_mask;
   u8 dns[2][4];

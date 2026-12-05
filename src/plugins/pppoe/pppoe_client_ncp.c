@@ -206,7 +206,8 @@ pppoe_ncp_tick (pppoe_ncp_t *ncp, f64 now, pppoe_auth_send_fn send,
     return;
   if (ncp->attempts >= ncp->limits.max_configure)
     {
-      ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_TO_EXPIRED);
+      /* RFC 1661 TO-: remain available for a new peer request. */
+      ncp->state = PPPOE_FSM_STOPPED;
       return;
     }
 
@@ -255,6 +256,7 @@ ncp_peer_request (pppoe_ncp_t *ncp, u8 id, const u8 *data, u16 len,
       ncp->state = PPPOE_NCP_REQ_SENT;
       ncp->request_sent = 0;
       ncp->attempts = 0;
+      ncp->configure_changes = 0;
       ncp->id++;
       ncp->deadline = now;
       ncp->iid_missing_nak = 0;
@@ -386,6 +388,12 @@ pppoe_ncp_input (pppoe_ncp_t *ncp, const u8 *data, u16 len,
         }
       if (ncp->state == PPPOE_NCP_FAILED)
         break;
+      if (++ncp->configure_changes > 4U * ncp->limits.max_configure)
+        {
+          ncp->state = PPPOE_NCP_FAILED;
+          break;
+        }
+      ncp->attempts = 0;
       ncp->request_sent = 0;
       ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_RCN);
       ncp->id++;
@@ -401,6 +409,20 @@ pppoe_ncp_input (pppoe_ncp_t *ncp, const u8 *data, u16 len,
         }
       break;
     case NCP_TERM_ACK:
+      if (ncp->state == PPPOE_NCP_OPENED)
+        {
+          /* RTA in Opened: withdraw this family and renegotiate. */
+          ncp->state = PPPOE_NCP_REQ_SENT;
+          ncp->request_sent = 0;
+          ncp->attempts = 0;
+          ncp->configure_changes = 0;
+          ncp->nak_count = 0;
+          ncp->iid_missing_nak = 0;
+          ncp->id++;
+          ncp->deadline = now;
+        }
+      else
+        ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_RTA);
       break;
     case NCP_CODE_REJ:
       if (n && opt[0] >= NCP_CONF_REQ && opt[0] <= NCP_CODE_REJ)
