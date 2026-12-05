@@ -404,6 +404,14 @@ class TestPPPoEClient(VppTestCase):
         """A colliding IID is NAKed with a distinct nonzero local IID."""
         self.native_discovery(iid_collision=True)
 
+    def test_jumbo_mru_probe(self):
+        """MRU-sized Echo confirms a 1500-byte transmit path."""
+        self.native_discovery(jumbo=True)
+
+    def test_jumbo_mru_fallback(self):
+        """A failed jumbo Echo falls back to a 1492-byte transmit cap."""
+        self.native_discovery(jumbo=True, jumbo_fallback=True)
+
     def test_persistent_redial(self):
         """Retain interface and static route across replacement session ID."""
         self.native_discovery(redial=True)
@@ -413,7 +421,8 @@ class TestPPPoEClient(VppTestCase):
                          service_name=b"", redial=False,
                          wildcard_service=False, rejected_protocol=0,
                          ncp_term_ack=False, control_mru=False,
-                         iid_collision=False):
+                         iid_collision=False, jumbo=False,
+                         jumbo_fallback=False):
         self.create_pg_interfaces(range(2))
         wan, lan = self.pg_interfaces
         wan.admin_up()
@@ -424,6 +433,13 @@ class TestPPPoEClient(VppTestCase):
         self.pg_enable_capture(self.pg_interfaces)
         start = f"pppoe client dial interface {wan.name}"
         config_cmd = f"set pppoe client interface {wan.name} echo-interval 0"
+        if jumbo:
+            self.vapi.cli(f"set interface mtu 1508 {wan.name}")
+            wan.set_l3_mtu(1508)
+            config_cmd = (f"set pppoe client interface {wan.name} "
+                          "max-payload 1500 echo-interval 3600 echo-failures 1")
+        mru = 1500 if jumbo else 1492
+        max_payload_tag = self.tag(0x0120, struct.pack("!H", mru)) if jumbo else b""
         if service_name:
             config_cmd += " service-name " + service_name.decode("ascii")
         if auth:
@@ -438,6 +454,8 @@ class TestPPPoEClient(VppTestCase):
             self.assertEqual(padi[PPPoED].code, 0x09)
             token = self.find_tag(padi, 0x0103)
             self.assertEqual(self.find_tag(padi, 0x0101), service_name)
+            if jumbo:
+                self.assertEqual(self.find_tag(padi, 0x0120), struct.pack("!H", mru))
             service = self.tag(0x0101, service_name)
             host = self.tag(0x0103, token)
             cookie = b"test-cookie"
@@ -448,6 +466,7 @@ class TestPPPoEClient(VppTestCase):
                 / Raw(
                     service + host + self.tag(0x0102, b"test-ac")
                     + self.tag(0x0104, cookie) + self.tag(0x0110, relay)
+                    + max_payload_tag
                 )
             )
             if service_name:
@@ -485,7 +504,7 @@ class TestPPPoEClient(VppTestCase):
                 / PPPoED(code=0x65, sessionid=77)
                 / Raw((self.tag(0x0101, b"accepted-service")
                        if wildcard_service else service)
-                      + host + self.tag(0x0110, relay))
+                      + host + self.tag(0x0110, relay) + max_payload_tag)
             )
             if service_name:
                 for invalid in (self.tag(0x0101, b"wrong"), service + service):
@@ -523,7 +542,7 @@ class TestPPPoEClient(VppTestCase):
             self.assertEqual(struct.unpack("!H", rejected[4:6])[0], 4 + len(original))
             self.assertEqual(rejected[6:6 + len(original)], original)
 
-            self.assertEqual(options[:4], b"\x01\x04\x05\xd4")
+            self.assertEqual(options[:4], b"\x01\x04" + struct.pack("!H", mru))
             self.assertEqual(options[4:6], b"\x05\x06")
             self.assertEqual(len(options), 10)
             local_magic = options[6:10]
@@ -584,7 +603,7 @@ class TestPPPoEClient(VppTestCase):
             peer_magic = struct.pack("!I",
                 (struct.unpack("!I", local_magic)[0] % 0xffffffff) + 1)
             peer_options = (b"\x01\x04" + struct.pack(
-                "!H", 1280 if control_mru else 1492
+                "!H", 1280 if control_mru else mru
             ) + b"\x05\x06" + peer_magic)
             if auth == 0xC023:
                 peer_options += b"\x03\x04\xc0\x23"
@@ -639,6 +658,20 @@ class TestPPPoEClient(VppTestCase):
                 auth_done = auth_packet(3, ident, b"OK")
             else:
                 auth_done = local_ack
+            if jumbo:
+                probe_pkt = self.send_and_expect(wan, [auth_done], wan, n_rx=1)[0]
+                payload = bytes(probe_pkt[PPPoE].payload)
+                self.assertEqual(payload[:3], b"\xc0\x21\x09")
+                self.assertEqual(struct.unpack("!H", payload[4:6])[0], 1500)
+                pending = self.vapi.pppoe_client_dump(sw_if_index=wan.sw_if_index)[0]
+                self.assertFalse(pending.ip4_up or pending.ip6_up)
+                if jumbo_fallback:
+                    self.pg_enable_capture(self.pg_interfaces)
+                    probe_pkt = wan.get_capture(1, timeout=5)[0]
+                    payload = bytes(probe_pkt[PPPoE].payload)
+                    self.assertEqual(payload[:3], b"\xc0\x21\x09")
+                    self.assertEqual(struct.unpack("!H", payload[4:6])[0], 1492)
+                auth_done = control(10, payload[3], peer_magic + payload[10:])
             ncp_packets = self.send_and_expect(wan, [auth_done], wan, n_rx=2)
             requests = {
                 struct.unpack("!H", bytes(pkt[PPPoE].payload)[:2])[0]:
@@ -743,6 +776,11 @@ class TestPPPoEClient(VppTestCase):
             self.assertNotEqual(row.network_sw_if_index, 0xffffffff)
             self.assertGreaterEqual(row.pads_rx, 1)
             name = state.split("network-interface ", 1)[1].split()[0]
+            if jumbo:
+                interfaces = self.vapi.sw_interface_dump(
+                    sw_if_index=row.network_sw_if_index
+                )
+                self.assertEqual(interfaces[0].mtu[0], 1492 if jumbo_fallback else 1500)
             addresses = self.vapi.cli("show interface address")
             self.assertIn(name, addresses)
             self.assertIn("192.0.2.2", addresses)

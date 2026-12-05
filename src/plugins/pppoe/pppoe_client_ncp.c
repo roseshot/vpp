@@ -208,7 +208,7 @@ pppoe_ncp_tick (pppoe_ncp_t *ncp, f64 now, pppoe_auth_send_fn send,
   if (ncp->attempts >= ncp->limits.max_configure)
     {
       /* RFC 1661 TO-: remain available for a new peer request. */
-      ncp->state = PPPOE_FSM_STOPPED;
+      ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_TO_EXPIRED);
       return;
     }
 
@@ -353,8 +353,8 @@ pppoe_ncp_input (pppoe_ncp_t *ncp, const u8 *data, u16 len,
           (pppoe_fsm_peer_acked (ncp->state) &&
            !clib_memcmp (ncp->local, ncp->peer, ncp_value_size (ncp))))
         return;
-      pppoe_fsm_irc (&ncp->attempts);
-      ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_RCA);
+      ncp->state = pppoe_fsm_apply (ncp->state, PPPOE_FSM_RCA,
+                                     &ncp->attempts, ncp->limits.max_configure);
       break;
     case NCP_CONF_NAK:
     case NCP_CONF_REJ:
@@ -396,9 +396,9 @@ pppoe_ncp_input (pppoe_ncp_t *ncp, const u8 *data, u16 len,
           ncp->state = PPPOE_NCP_FAILED;
           break;
         }
-      pppoe_fsm_irc (&ncp->attempts);
       ncp->request_sent = 0;
-      ncp->state = pppoe_fsm_event (ncp->state, PPPOE_FSM_RCN);
+      ncp->state = pppoe_fsm_apply (ncp->state, PPPOE_FSM_RCN,
+                                     &ncp->attempts, ncp->limits.max_configure);
       ncp->id++;
       ncp->deadline = now;
       break;

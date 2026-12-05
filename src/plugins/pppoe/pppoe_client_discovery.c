@@ -420,7 +420,7 @@ discovery_protocol_reject (discovery_client_t *c, const u8 *payload,
   if (c->lcp.rejected_codes & (1U << 8))
     return;
   u8 *packet = 0;
-  u16 n = clib_min (len, c->lcp.peer_mru - 4);
+  u16 n = clib_min (len, pppoe_lcp_tx_mru (&c->lcp) - 4);
   u16 total = n + 4;
   u8 header[4] = { 8, ++c->reject_id, total >> 8, total & 0xff };
   vec_add (packet, header, sizeof (header));
@@ -484,6 +484,9 @@ discovery_ncp_sync (discovery_client_t *c)
       return;
     }
 
+  /* Delay NCP transmission until the transmit path has been tested. */
+  if (!pppoe_lcp_probe_ready (&c->lcp))
+    return;
   if (c->ipcp.state == PPPOE_NCP_DOWN)
     pppoe_ncp_start (&c->ipcp, PPPOE_IPCP_PROTOCOL, c->local);
   if (c->ipv6cp.state == PPPOE_NCP_DOWN)

@@ -70,16 +70,18 @@ typedef int (*pppoe_lcp_send_fn) (void *ctx, const u8 *data, u16 length);
 static_always_inline u16
 pppoe_lcp_packet_limit (const pppoe_lcp_t *lcp, u8 code, u8 transmit)
 {
-  if (code >= 1 && code <= 7)
-    return lcp->max_mru;
-  return transmit ? lcp->peer_mru : lcp->local_mru;
+  u16 limit = code >= 1 && code <= 7 ? lcp->max_mru :
+                (transmit ? lcp->peer_mru : lcp->local_mru);
+  return transmit && lcp->tx_mru_cap ? clib_min (limit, lcp->tx_mru_cap) :
+                                      limit;
 }
 
 static_always_inline int
 pppoe_lcp_probe_ready (const pppoe_lcp_t *lcp)
 {
-  return lcp->peer_mru <= PPPOE_LCP_MRU || !lcp->echo_interval ||
-         lcp->probe_done;
+  return lcp->peer_mru <= PPPOE_LCP_MRU ||
+         (lcp->tx_mru_cap && lcp->tx_mru_cap <= PPPOE_LCP_MRU) ||
+         !lcp->echo_interval || lcp->probe_done;
 }
 
 static_always_inline u16

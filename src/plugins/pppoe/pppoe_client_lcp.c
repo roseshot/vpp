@@ -316,7 +316,7 @@ pppoe_lcp_tick (pppoe_lcp_t *lcp, f64 now, pppoe_lcp_send_fn send,
     return;
   if (lcp->attempts >= lcp->limits.max_configure)
     {
-      lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_TO_EXPIRED);
+      lcp->state = PPPOE_LCP_FAILED;
       return;
     }
   if (pppoe_fsm_local_acked (lcp->state))
@@ -481,8 +481,8 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
           id != lcp->id ||
           n != expected_len || clib_memcmp (expected, options, n))
         return;
-      pppoe_fsm_irc (&lcp->attempts);
-      lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_RCA);
+      lcp->state = pppoe_fsm_apply (lcp->state, PPPOE_FSM_RCA,
+                                     &lcp->attempts, lcp->limits.max_configure);
       break;
     case LCP_CONF_NAK:
     case LCP_CONF_REJ:
@@ -497,9 +497,9 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
           lcp->state = PPPOE_LCP_FAILED;
           break;
         }
-      pppoe_fsm_irc (&lcp->attempts);
       lcp->request_sent = 0;
-      lcp->state = pppoe_fsm_event (lcp->state, PPPOE_FSM_RCN);
+      lcp->state = pppoe_fsm_apply (lcp->state, PPPOE_FSM_RCN,
+                                     &lcp->attempts, lcp->limits.max_configure);
       lcp->id++;
       lcp->deadline = now;
       break;
@@ -544,7 +544,7 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
             }
           clib_memcpy_fast (reply, &lcp->local_magic, 4);
           lcp_send_packet (send, ctx, LCP_ECHO_REPLY, id, reply,
-                           clib_min (n, lcp->peer_mru - 4));
+                           clib_min (n, pppoe_lcp_packet_limit (lcp, LCP_ECHO_REPLY, 1) - 4));
           vec_free (reply);
         }
       break;
@@ -587,7 +587,7 @@ pppoe_lcp_input (pppoe_lcp_t *lcp, const u8 *data, u16 len,
     default:
       /* RUC is valid during negotiation as well as in Opened. */
       lcp_send_packet (send, ctx, LCP_CODE_REJ, ++lcp->code_reject_id,
-                       data, clib_min (plen, lcp->max_mru - 4));
+                       data, clib_min (plen, pppoe_lcp_packet_limit (lcp, LCP_CODE_REJ, 1) - 4));
       break;
     }
 }
