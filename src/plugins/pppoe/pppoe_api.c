@@ -435,11 +435,18 @@ pppoe_client_api_event (const pppoe_client_status_t *s)
     rmp->sequence = sequence;
     rmp->state = (vl_api_pppoe_client_state_t) s->state;
     rmp->last_reason = client_api_reason (s->last_reason);
-#define _(f) rmp->f = s->f
-    _ (sw_if_index); _ (network_sw_if_index); _ (configured); _ (runtime);
-    _ (dial); _ (closing); _ (session_id); _ (last_error_tag);
-    _ (lcp_opened); _ (auth_complete); _ (ip4_up); _ (ip6_up);
-#undef _
+    rmp->sw_if_index = s->sw_if_index;
+    rmp->network_sw_if_index = s->network_sw_if_index;
+    rmp->configured = s->configured;
+    rmp->runtime = s->runtime;
+    rmp->dial = s->dial;
+    rmp->closing = s->closing;
+    rmp->session_id = s->session_id;
+    rmp->last_error_tag = s->last_error_tag;
+    rmp->lcp_opened = s->lcp_opened;
+    rmp->auth_complete = s->auth_complete;
+    rmp->ip4_up = s->ip4_up;
+    rmp->ip6_up = s->ip6_up;
     clib_memcpy_fast (rmp->local_ip4, s->local_ip4, 4);
     clib_memcpy_fast (rmp->peer_ip4, s->peer_ip4, 4);
     clib_memcpy_fast (rmp->local_ip6, s->local_ip6, 16);

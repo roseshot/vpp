@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Native RFC 2516 discovery; PPP negotiation is a separate state machine. */
 
+#include <ppp/packet.h>
 #include <pppoe/pppoe.h>
 #include <pppoe/pppoe_client_control.h>
 #include <vnet/api_errno.h>
