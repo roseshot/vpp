@@ -576,15 +576,14 @@ zero_ports:
   return 0;
 }
 always_inline ip6_sv_reass_rc_t
-ip6_sv_reass_update (vlib_main_t *vm, vlib_node_runtime_t *node,
-		     ip6_sv_reass_main_t *rm, ip6_sv_reass_t *reass, u32 bi0,
-		     ip6_frag_hdr_t *frag_hdr, bool extended)
+ip6_sv_reass_update (vlib_main_t *vm, vlib_node_runtime_t *node, ip6_sv_reass_main_t *rm,
+		     ip6_header_t *fip, ip6_sv_reass_t *reass, u32 bi0, ip6_frag_hdr_t *frag_hdr,
+		     bool extended)
 {
   vlib_buffer_t *fb = vlib_get_buffer (vm, bi0);
   vnet_buffer_opaque_t *fvnb = vnet_buffer (fb);
   fvnb->ip.reass.ip6_frag_hdr_offset =
     (u8 *) frag_hdr - (u8 *) vlib_buffer_get_current (fb);
-  ip6_header_t *fip = vlib_buffer_get_current (fb);
 
   vec_add1 (reass->cached_buffers, bi0);
 
@@ -642,7 +641,7 @@ ip6_sv_reass_update (vlib_main_t *vm, vlib_node_runtime_t *node,
   if (!ip6_frag_hdr_more (frag_hdr))
     {
       reass->last_fragment_seen = true;
-      reass->total_ip_payload_length = fragment_last - 1;
+      reass->total_ip_payload_length = fragment_first + fragment_length;
       vlib_buffer_t *b0 = vlib_get_buffer (vm, bi0);
       if (PREDICT_FALSE (b0->flags & VLIB_BUFFER_IS_TRACED))
 	{
@@ -938,8 +937,7 @@ ip6_sv_reassembly_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	    }
 
 	  u32 counter = ~0;
-	  switch (ip6_sv_reass_update (vm, node, rm, reass, bi0, frag_hdr,
-				       a.extended))
+	  switch (ip6_sv_reass_update (vm, node, rm, ip0, reass, bi0, frag_hdr, a.extended))
 	    {
 	    case IP6_SV_REASS_RC_OK:
 	      /* nothing to do here */
@@ -1948,7 +1946,8 @@ ip6_sv_reass_extended_lock (vlib_buffer_t *b,
     per_thread->pool, vnet_buffer2 (b)->ip.reass.pool_index);
   if (vnet_buffer2 (b)->ip.reass.id == reass->id)
     {
-      *a->total_ip_payload_length = reass->total_ip_payload_length;
+      if (a->total_ip_payload_length)
+	*a->total_ip_payload_length = reass->total_ip_payload_length;
 
       *a->first_fragment_buffer_index = reass->first_fragment_clone_bi;
       *a->first_fragment_total_ip_header_length =

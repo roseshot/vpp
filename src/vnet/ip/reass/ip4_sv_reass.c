@@ -1099,6 +1099,7 @@ slow_path:
 		{
 		  next0 = IP4_SV_REASSEMBLY_NEXT_INPUT;
 		}
+	      vnet_buffer (b0)->ip.reass.l4_hdr_truncated = 0;
 	      vnet_buffer (b0)->ip.reass.is_fragment = 1;
 	      vnet_buffer (b0)->ip.reass.is_non_first_fragment =
 		!!fragment_first;
@@ -1175,6 +1176,7 @@ slow_path:
 		  to_next[0] = bi0;
 		  to_next += 1;
 		  n_left_to_next -= 1;
+		  vnet_buffer (b0)->ip.reass.l4_hdr_truncated = 0;
 		  vnet_buffer (b0)->ip.reass.is_fragment = 1;
 		  vnet_buffer (b0)->ip.reass.is_non_first_fragment =
 		    !!ip4_get_fragment_offset (ip0);
@@ -2176,7 +2178,8 @@ ip4_sv_reass_extended_lock (vlib_buffer_t *b,
     per_thread->pool, vnet_buffer2 (b)->ip.reass.pool_index);
   if (vnet_buffer2 (b)->ip.reass.id == reass->id)
     {
-      *a->total_ip_payload_length = reass->total_ip_payload_length;
+      if (a->total_ip_payload_length)
+	*a->total_ip_payload_length = reass->total_ip_payload_length;
 
       *a->first_fragment_buffer_index = reass->first_fragment_clone_bi;
       *a->first_fragment_total_ip_header_length =
